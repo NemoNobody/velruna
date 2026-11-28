@@ -1,0 +1,110 @@
+//go:build !windows
+
+package job
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+// ErrProcessInfoUnsupported reports that the platform cannot answer a
+// process question (start time, command line). Callers degrade to the checks
+// they do have instead of failing the operation.
+var ErrProcessInfoUnsupported = errors.New("process information is not available on this platform")
+
+// ProcessAlive reports whether a pid currently exists and can still do work.
+// A zombie is reported as not alive: it exists in the pid table only because
+// nobody reaped it, and treating it as "running" would make a cancel look
+// failed forever. EPERM means the process exists but belongs to someone else —
+// alive enough for our purposes.
+func ProcessAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(pid, 0)
+	if err != nil && !errors.Is(err, syscall.EPERM) {
+		return false
+	}
+	if state, ok := processState(pid); ok && state == 'Z' {
+		return false
+	}
+	return true
+}
+
+// processState reads the single-letter state of a pid (field 3 of
+// /proc/<pid>/stat). The boolean is false when the file is unavailable (macOS
+// has no procfs), in which case the caller keeps the plain kill(0) answer.
+func processState(pid int) (byte, bool) {
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0, false
+	}
+	end := strings.LastIndexByte(string(raw), ')')
+	if end < 0 || end+2 >= len(raw) {
+		return 0, false
+	}
+	return raw[end+2], true
+}
+
+// ProcessStartTime is the kernel's start time of a pid (field 22 of
+// /proc/<pid>/stat, in clock ticks since boot). Together with the pid it makes
+// pid reuse detectable.
+func ProcessStartTime(pid int) (uint64, error) {
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0, err
+	}
+	// The comm field is parenthesized and may contain spaces and parens, so
+	// fields are counted after the LAST ')'.
+	end := strings.LastIndexByte(string(raw), ')')
+	if end < 0 {
+		return 0, fmt.Errorf("malformed /proc/%d/stat", pid)
+	}
+	fields := strings.Fields(string(raw[end+1:]))
+	// After comm: field 3 (state) is fields[0]; starttime is kernel field 22.
+	idx := 22 - 3
+	if len(fields) <= idx {
+		return 0, fmt.Errorf("malformed /proc/%d/stat: %d fields", pid, len(fields))
+	}
+	v, err := strconv.ParseUint(fields[idx], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse starttime of pid %d: %w", pid, err)
+	}
+	return v, nil
+}
+
+// ProcessCmdline returns the argv of a pid, as the kernel recorded it.
+func ProcessCmdline(pid int) ([]string, error) {
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
+	if err != nil {
+		return nil, err
+	}
+	parts := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+	if len(parts) == 1 && parts[0] == "" {
+		return nil, nil
+	}
+	return parts, nil
+}
+
+// SignalGroup signals the whole process group led by pid. The wrapper is a
+// session leader (Setsid), so its pgid equals its pid, and a negative pid
+// reaches the command and every child it spawned.
+func SignalGroup(pid int, hard bool) error {
+	sig := syscall.SIGTERM
+	if hard {
+		sig = syscall.SIGKILL
+	}
+	if err := syscall.Kill(-pid, sig); err != nil {
+		// A group kill fails with ESRCH when the leader already exited; signal
+		// the pid itself so a leftover child in a different group still goes.
+		if errors.Is(err, syscall.ESRCH) {
+			return syscall.Kill(pid, sig)
+		}
+		return err
+	}
+	return nil
+}
