@@ -150,30 +150,122 @@ func (c *Client) CaptureExec(ctx context.Context, req ExecRequest) (*ExecResult,
 	}
 
 	// The command line is data too: a credential in argv must not land in the
-	// plaintext store through the title. Both fields go through the same guard.
-	raw := string(capture.bytes())
+	// plaintext store through the title. The same guard runs inside the shared
+	// storage path below.
+	return c.storeCapture(ctx, captureStoreInput{
+		key:      key,
+		url:      "exec://" + key,
+		title:    "exec: " + strings.Join(req.Argv, " "),
+		project:  req.Project,
+		capture:  capture,
+		force:    req.Force,
+		exitCode: exitCode,
+		timedOut: timedOut,
+		signal:   signal,
+		elapsed:  elapsed,
+	})
+}
+
+// CapturedInput is output that has ALREADY been collected and now has to be
+// stored exactly like a capture: head/tail cap, sha256 over the raw bytes,
+// redaction, dedupe by key and one docs-index document. CaptureExec builds the
+// same shape from a fresh run; the job worker uses it to consolidate the live
+// log chunks of one segment.
+//
+// Key is both the document id and the dedupe identity, so a retried
+// consolidation of the same segment writes once.
+type CapturedInput struct {
+	Key      string
+	URL      string // defaults to "exec://"+Key
+	Title    string // redacted before storing, like command output
+	Data     []byte
+	MaxBytes int64
+	Force    bool
+	Project  string
+	Elapsed  time.Duration
+	ExitCode *int
+	TimedOut bool
+	Signal   string
+}
+
+// StoreCaptured stores output that was produced elsewhere. It is CaptureExec
+// minus the exec: the storage path (cap, hash, redaction, dedupe, docs index)
+// is shared, so a consolidated job segment reads exactly like a captured
+// command and existing exec readers need no special case.
+func (c *Client) StoreCaptured(ctx context.Context, in CapturedInput) (*ExecResult, error) {
+	if in.Key == "" {
+		return nil, errors.New("exec: empty capture key")
+	}
+	if in.MaxBytes < 0 {
+		return nil, fmt.Errorf("exec: max bytes must be 0 or greater, got %d", in.MaxBytes)
+	}
+	if err := c.EnsureDocsIndex(ctx); err != nil {
+		return nil, err
+	}
+	capture := newExecCapture(in.MaxBytes)
+	// Buffering through the same writer keeps one implementation of the
+	// head/tail budget and the rune-boundary cut.
+	_, _ = capture.Write(in.Data)
+	url := in.URL
+	if url == "" {
+		url = "exec://" + in.Key
+	}
+	return c.storeCapture(ctx, captureStoreInput{
+		key:      in.Key,
+		url:      url,
+		title:    in.Title,
+		project:  in.Project,
+		capture:  capture,
+		force:    in.Force,
+		exitCode: in.ExitCode,
+		timedOut: in.TimedOut,
+		signal:   in.Signal,
+		elapsed:  in.Elapsed,
+	})
+}
+
+// captureStoreInput is the internal shape shared by CaptureExec and
+// StoreCaptured. The capture carries the full-stream hash and byte count even
+// when only a head/tail window of it is stored, so the fields cannot be
+// recomputed from bytes() alone.
+type captureStoreInput struct {
+	key      string
+	url      string
+	title    string
+	project  string
+	capture  *execCapture
+	force    bool
+	exitCode *int
+	timedOut bool
+	signal   string
+	elapsed  time.Duration
+}
+
+// storeCapture is the single storage path for captured output.
+func (c *Client) storeCapture(ctx context.Context, in captureStoreInput) (*ExecResult, error) {
+	raw := string(in.capture.bytes())
 	text, outputRows := redactExecText("output", raw)
-	title, titleRows := redactExecText("title", "exec: "+strings.Join(req.Argv, " "))
+	title, titleRows := redactExecText("title", in.title)
 	redactions := make([]model.Redaction, 0, len(titleRows)+len(outputRows))
 	redactions = append(redactions, titleRows...)
 	redactions = append(redactions, outputRows...)
 
-	// The content hash covers every raw byte the command streamed, before
+	// The content hash covers every raw byte the producer emitted, before
 	// redaction and before truncation. It is the dedupe identity: a rewritten
 	// title or redacted span must not move it, and a change anywhere in a
 	// stream whose middle was dropped must still be detected. A hash of raw
 	// bytes reveals nothing about their content.
-	sha := capture.hexSHA256()
+	sha := in.capture.hexSHA256()
 
 	storedRunes := utf8.RuneCountInString(text)
 	// SizeRaw describes the STORED text: measured after the rune-boundary cut
 	// and the redaction, so it matches the bytes a read returns.
 	storedBytes := len(text)
 	fullChars := storedRunes
-	if capture.truncated() {
+	if in.capture.truncated() {
 		// The dropped middle was never redacted, so adjust the full rune count
 		// by the redaction delta of the part that was retained.
-		fullChars = capture.fullRuneCount() + storedRunes - utf8.RuneCountInString(raw)
+		fullChars = in.capture.fullRuneCount() + storedRunes - utf8.RuneCountInString(raw)
 		if fullChars < storedRunes {
 			fullChars = storedRunes
 		}
@@ -191,15 +283,15 @@ func (c *Client) CaptureExec(ctx context.Context, req ExecRequest) (*ExecResult,
 
 	host, _ := os.Hostname()
 	doc := &model.Doc{
-		URL:         "exec://" + key,
-		URLHash:     key,
+		URL:         in.url,
+		URLHash:     in.key,
 		Title:       title,
-		Project:     req.Project,
+		Project:     in.project,
 		FetchedAt:   time.Now().UTC(),
 		Size:        storedRunes,
 		SizeRaw:     storedBytes,
 		FullChars:   fullChars,
-		Truncated:   capture.truncated(),
+		Truncated:   in.capture.truncated(),
 		FetchedBy:   host,
 		Via:         ViaExec,
 		Sections:    sections,
@@ -207,25 +299,25 @@ func (c *Client) CaptureExec(ctx context.Context, req ExecRequest) (*ExecResult,
 		ContentHash: sha,
 	}
 
-	prior, gerr := c.GetDocByHash(ctx, key)
+	prior, gerr := c.GetDocByHash(ctx, in.key)
 	switch {
-	case gerr == nil && !req.Force && prior.ContentHash == sha:
+	case gerr == nil && !in.force && prior.ContentHash == sha:
 		// Nothing is rewritten, so the answer describes the STORED document:
 		// this run's --max-bytes may differ from the one the copy was written
 		// with, and reporting this run's size/truncation would lie about what
 		// a reader will find.
 		return &ExecResult{
 			Status:     "unchanged",
-			ExitCode:   exitCode,
-			TimedOut:   timedOut,
-			Signal:     signal,
+			ExitCode:   in.exitCode,
+			TimedOut:   in.timedOut,
+			Signal:     in.signal,
 			Bytes:      int64(prior.SizeRaw),
-			TotalBytes: capture.total,
+			TotalBytes: in.capture.total,
 			SHA256:     sha,
-			DocHash:    key,
+			DocHash:    in.key,
 			Sections:   len(prior.Sections),
 			Truncated:  prior.Truncated,
-			Elapsed:    elapsed,
+			Elapsed:    in.elapsed,
 			Redactions: len(redactions),
 		}, nil
 	case gerr != nil && !errors.Is(gerr, ErrNoDoc):
@@ -237,16 +329,16 @@ func (c *Client) CaptureExec(ctx context.Context, req ExecRequest) (*ExecResult,
 	}
 	return &ExecResult{
 		Status:     "changed",
-		ExitCode:   exitCode,
-		TimedOut:   timedOut,
-		Signal:     signal,
+		ExitCode:   in.exitCode,
+		TimedOut:   in.timedOut,
+		Signal:     in.signal,
 		Bytes:      int64(storedBytes),
-		TotalBytes: capture.total,
+		TotalBytes: in.capture.total,
 		SHA256:     sha,
-		DocHash:    key,
+		DocHash:    in.key,
 		Sections:   len(sections),
-		Truncated:  capture.truncated(),
-		Elapsed:    elapsed,
+		Truncated:  in.capture.truncated(),
+		Elapsed:    in.elapsed,
 		Redactions: len(redactions),
 	}, nil
 }

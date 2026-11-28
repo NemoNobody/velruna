@@ -521,3 +521,73 @@ func TestCaptureExecWaitDelayKeepsCapture(t *testing.T) {
 		t.Error("the captured output was lost")
 	}
 }
+
+// TestStoreCapturedStoresPrecollectedBytes pins the second storage entry point:
+// consolidated job output takes the same cap/hash/redaction/doc path as a
+// captured command, and dedupes by key instead of re-running anything.
+func TestStoreCapturedStoresPrecollectedBytes(t *testing.T) {
+	st := &execStore{}
+	c, _ := newFakeClientCfg(t, docsMutate, st.respond)
+	ctx := context.Background()
+
+	in := CapturedInput{
+		Key:      "jobkey1",
+		URL:      "exec://job/j1/0",
+		Title:    "job j1 segment 0",
+		Data:     []byte("hello segment"),
+		MaxBytes: DefaultExecMaxBytes,
+	}
+	res, err := c.StoreCaptured(ctx, in)
+	if err != nil {
+		t.Fatalf("StoreCaptured: %v", err)
+	}
+	if res.Status != "changed" || res.DocHash != "jobkey1" {
+		t.Errorf("result = %+v, want changed under jobkey1", res)
+	}
+	if res.TotalBytes != int64(len("hello segment")) || res.Bytes != int64(len("hello segment")) {
+		t.Errorf("bytes = %d/%d, want %d", res.Bytes, res.TotalBytes, len("hello segment"))
+	}
+	if len(res.SHA256) != 64 {
+		t.Errorf("sha256 = %q, want 64 hex chars", res.SHA256)
+	}
+	if st.writes != 1 {
+		t.Fatalf("writes = %d, want 1", st.writes)
+	}
+
+	var doc model.Doc
+	if err := json.Unmarshal([]byte(st.stored), &doc); err != nil {
+		t.Fatalf("stored doc not decodable: %v", err)
+	}
+	if doc.URL != "exec://job/j1/0" || doc.URLHash != "jobkey1" {
+		t.Errorf("url/url_hash = %q/%q, want the segment identity", doc.URL, doc.URLHash)
+	}
+	if doc.Via != ViaExec || doc.Project != "" {
+		t.Errorf("audit fields = via %q project %q", doc.Via, doc.Project)
+	}
+	if len(doc.Sections) != 1 || doc.Sections[0].Text != "hello segment" {
+		t.Errorf("sections = %+v, want the precollected text", doc.Sections)
+	}
+
+	// The same bytes under the same key are already stored: no second write.
+	res2, err := c.StoreCaptured(ctx, in)
+	if err != nil {
+		t.Fatalf("StoreCaptured(second): %v", err)
+	}
+	if res2.Status != "unchanged" {
+		t.Errorf("second status = %q, want unchanged", res2.Status)
+	}
+	if st.writes != 1 {
+		t.Errorf("an unchanged capture wrote again (writes = %d)", st.writes)
+	}
+}
+
+// TestStoreCapturedRejectsEmptyKey keeps the doc id contract local: a capture
+// without a key has no dedupe identity and must be refused before the wire.
+func TestStoreCapturedRejectsEmptyKey(t *testing.T) {
+	st := &execStore{}
+	c, _ := newFakeClientCfg(t, docsMutate, st.respond)
+
+	if _, err := c.StoreCaptured(context.Background(), CapturedInput{Data: []byte("x")}); err == nil {
+		t.Fatal("StoreCaptured accepted an empty key")
+	}
+}

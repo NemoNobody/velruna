@@ -14,16 +14,20 @@
 package job
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/NemoNobody/velruna/internal/client"
 	"github.com/NemoNobody/velruna/internal/config"
 	"github.com/NemoNobody/velruna/internal/model"
 	"github.com/NemoNobody/velruna/internal/secretguard"
@@ -280,3 +284,241 @@ func Terminate(j *model.Job, grace time.Duration) error {
 	}
 	return nil
 }
+
+// exitGrace is how long a command gets between SIGTERM and SIGKILL, both for a
+// cancel and for a timeout.
+const exitGrace = 10 * time.Second
+
+// killWaitLimit bounds the wait after a hard kill; a process that ignores even
+// SIGKILL must not hang the worker forever.
+const killWaitLimit = 30 * time.Second
+
+// RunWorker executes one job described by spec: it records `running` BEFORE the
+// command starts, refreshes the pulse, streams merged stdout+stderr and writes
+// the terminal state.
+//
+// The write order is the contract, not an implementation detail: a command must
+// never run without a `running` record a reader can see. Everything after that
+// record is best-effort by design — a store outage stalls the pulse and the log
+// but does not kill the job.
+func RunWorker(ctx context.Context, spec *Spec) error {
+	if spec == nil {
+		return fmt.Errorf("job worker: nil spec")
+	}
+	cfg := spec.Config
+	c, err := client.NewClient(cfg)
+	if err != nil {
+		return fmt.Errorf("job worker: %w", err)
+	}
+
+	// The pulse and the final writes must survive ctx cancellation: a worker
+	// being torn down still owes the store a terminal state. Individual store
+	// calls are already bounded, so "without cancel" does not mean "forever".
+	keepCtx := context.WithoutCancel(ctx)
+
+	if err := c.EnsureJobsIndexes(ctx); err != nil {
+		return fmt.Errorf("job worker: %w", err)
+	}
+
+	// Record the wrapper's pid and start time before anything executes. The
+	// start time is what makes `cancel --force` refuse a reused pid.
+	pid := os.Getpid()
+	pidStart, err := ProcessStartTime(pid)
+	if err != nil {
+		if !errors.Is(err, ErrProcessInfoUnsupported) {
+			return fmt.Errorf("job worker: read start time of pid %d: %w", pid, err)
+		}
+		pidStart = 0
+	}
+	if _, err := c.MarkJobRunning(ctx, spec.JobID, pid, pidStart, time.Now().UTC()); err != nil {
+		return fmt.Errorf("job worker: %w", err)
+	}
+
+	streamer := NewStreamer(StreamOptions{
+		JobID:           spec.JobID,
+		Sink:            c,
+		ChunkBytes:      DefaultStreamChunkBytes,
+		SegmentBytes:    cfg.JobLogSegmentBytes,
+		MaxTotalBytes:   cfg.JobLogMaxTotalBytes,
+		RedactTailBytes: int(cfg.JobRedactTailBytes),
+		Context:         keepCtx,
+	})
+	hb := NewHeartbeat(HeartbeatOptions{
+		JobID:    spec.JobID,
+		Interval: heartbeatInterval(cfg),
+		Beater:   c,
+	})
+	hbCtx, hbCancel := context.WithCancel(ctx)
+	defer hbCancel()
+	go hb.Run(hbCtx)
+
+	// No shell, no stdin, a scrubbed environment: nothing the user's command
+	// can print may contain the store credential.
+	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...)
+	cmd.Dir = spec.Cwd
+	cmd.Env = SanitizedEnv(os.Environ(), cfg.OpenSearchPassword)
+	cmd.Stdin = nil
+	cmd.Stdout = streamer
+	cmd.Stderr = streamer
+	setProcessGroup(cmd)
+
+	if err := cmd.Start(); err != nil {
+		// The record says running and nothing executed: write the honest state
+		// instead of leaving a record the pulse will eventually call lost.
+		if _, ferr := c.FinishJob(keepCtx, spec.JobID, model.JobFailed, nil,
+			fmt.Sprintf("start %q: %v", spec.Argv[0], err), "", false, time.Now().UTC()); ferr != nil {
+			return fmt.Errorf("job worker: start %q: %v (finish: %w)", spec.Argv[0], err, ferr)
+		}
+		return fmt.Errorf("job worker: start %q: %w", spec.Argv[0], err)
+	}
+	childPid := cmd.Process.Pid
+
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+
+	timeout := jobTimeout(spec, cfg)
+	var timeoutCh <-chan time.Time
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
+
+	var (
+		runErr    error
+		timedOut  bool
+		cancelled bool
+		ctxDone   bool
+	)
+loop:
+	for {
+		select {
+		case runErr = <-waitCh:
+			break loop
+		case <-timeoutCh:
+			timedOut = true
+			terminateGroup(childPid, exitGrace)
+			runErr, _ = awaitWait(waitCh, killWaitLimit)
+			break loop
+		case <-hb.Canceled():
+			cancelled = true
+			terminateGroup(childPid, exitGrace)
+			runErr, _ = awaitWait(waitCh, killWaitLimit)
+			break loop
+		case <-ctx.Done():
+			ctxDone = true
+			terminateGroup(childPid, exitGrace)
+			runErr, _ = awaitWait(waitCh, killWaitLimit)
+			break loop
+		}
+	}
+	hbCancel()
+
+	// Flush refuses to lose the held tail; consolidation then makes each
+	// closed segment durable in the docs index.
+	_ = streamer.Flush()
+	var (
+		finalHash  string
+		collectErr error
+	)
+	for _, segment := range streamer.ClosedSegments() {
+		hash, cerr := CollectSegment(keepCtx, c, spec.JobID, segment)
+		if cerr != nil {
+			collectErr = cerr
+			continue
+		}
+		if hash != "" {
+			finalHash = hash
+		}
+	}
+
+	state, exitCode, errText := classifyRun(runErr, timedOut, cancelled, ctxDone, timeout)
+	if collectErr != nil && errText == "" {
+		errText = "log consolidation: " + collectErr.Error()
+	}
+	if _, err := c.FinishJob(keepCtx, spec.JobID, state, exitCode, errText, finalHash, timedOut, time.Now().UTC()); err != nil {
+		return fmt.Errorf("job worker: %w", err)
+	}
+
+	// job_log_keep_days == 0 means "chunks are transient": they are deleted
+	// once the consolidated documents are durable. DeleteJobLogChunks is not
+	// part of this slice yet; when it lands, call it here.
+	return nil
+}
+
+// jobTimeout resolves the effective timeout: the per-job override wins, then
+// the config default. Zero means "no timeout".
+func jobTimeout(spec *Spec, cfg *config.Config) time.Duration {
+	if spec.TimeoutSeconds > 0 {
+		return time.Duration(spec.TimeoutSeconds) * time.Second
+	}
+	if cfg.JobTimeoutMinutes > 0 {
+		return time.Duration(cfg.JobTimeoutMinutes) * time.Minute
+	}
+	return 0
+}
+
+// heartbeatInterval is the pulse period the record declares, with the model
+// default for an unset config.
+func heartbeatInterval(cfg *config.Config) time.Duration {
+	if cfg.JobHeartbeatSeconds > 0 {
+		return time.Duration(cfg.JobHeartbeatSeconds) * time.Second
+	}
+	return model.DefaultJobHeartbeatInterval
+}
+
+// classifyRun turns the wait outcome into the terminal state, the exit code and
+// the error text. A command that exited non-zero is data, not an error.
+func classifyRun(runErr error, timedOut, cancelled, ctxDone bool, timeout time.Duration) (model.JobState, *int, string) {
+	switch {
+	case timedOut:
+		return model.JobFailed, nil, fmt.Sprintf("timed out after %s", timeout)
+	case cancelled:
+		return model.JobCancelled, nil, ""
+	case ctxDone:
+		return model.JobFailed, nil, "worker context canceled"
+	case runErr == nil:
+		code := 0
+		return model.JobDone, &code, ""
+	}
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) {
+		if code := exitErr.ExitCode(); code >= 0 {
+			return model.JobFailed, &code, runErr.Error()
+		}
+	}
+	return model.JobFailed, nil, runErr.Error()
+}
+
+// terminateGroup asks the command's group to stop, then forces it after the
+// grace period. The wrapper's own pid is never signalled: the group leader here
+// is the child, not the worker.
+func terminateGroup(pid int, grace time.Duration) {
+	_ = SignalGroup(pid, false)
+	deadline := time.Now().Add(grace)
+	for time.Now().Before(deadline) {
+		if !ProcessAlive(pid) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	_ = SignalGroup(pid, true)
+}
+
+// awaitWait waits for cmd.Wait with a hard bound.
+func awaitWait(waitCh <-chan error, limit time.Duration) (error, bool) {
+	select {
+	case err := <-waitCh:
+		return err, true
+	case <-time.After(limit):
+		return nil, false
+	}
+}
+
+// setProcessGroup would put the command in its own process group so a group
+// signal reaches its children. Setting SysProcAttr.Setpgid needs a file per
+// platform (the field does not exist on Windows), and this slice adds none, so
+// this is a no-op: the worker still stops the direct child, and full process
+// tree cleanup is the coordinator's follow-up (internal/job/proc_unix.go /
+// proc_windows.go, called from here).
+func setProcessGroup(cmd *exec.Cmd) { _ = cmd }
