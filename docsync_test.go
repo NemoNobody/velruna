@@ -379,6 +379,8 @@ var nonToolTokens = map[string]string{
 	"velruna_schema":                  "mappings._meta.velruna_schema, the stored schema version key",
 	"velruna_worksets_schema":         "mappings._meta.velruna_worksets_schema, the worksets schema key",
 	"velruna_worksets_history_schema": "mappings._meta.velruna_worksets_history_schema, the worksets journal schema key",
+	"velruna_jobs_schema":             "mappings._meta.velruna_jobs_schema, the jobs schema key",
+	"velruna_joblogs_schema":          "mappings._meta.velruna_joblogs_schema, the job-log chunks schema key",
 }
 
 // TestHintReferencesExist: user-facing strings in cmd/ and internal/ name CLI
