@@ -112,6 +112,61 @@ type Config struct {
 	// ownership lock entirely.
 	WorksetTakeoverSeconds int `json:"workset_takeover_seconds"`
 
+	// JobsIndexName is the index holding async job records, one document per
+	// job. Separate from the facts index on purpose: a job is a process
+	// lifecycle row with its own retention, not a remembered fact.
+	JobsIndexName string `json:"jobs_index_name"`
+
+	// JobLogsIndexPrefix prefixes the per-day live-log chunk indices
+	// (`<prefix>-YYYY.MM.DD`). Chunks exist while a job runs and are deleted
+	// after the consolidated document is written.
+	JobLogsIndexPrefix string `json:"job_logs_index_prefix"`
+
+	// JobKeepDays retires TERMINAL job documents. Running and stale records
+	// are never removed automatically: an unfinished record is the journal of
+	// work in flight, not garbage.
+	JobKeepDays int `json:"job_keep_days"`
+
+	// JobLogKeepDays retires live-log chunks after consolidation. Zero means
+	// the worker deletes them as soon as the consolidated document is written.
+	JobLogKeepDays int `json:"job_log_keep_days"`
+
+	// JobLogSegmentBytes splits one job's live output into segments, so a long
+	// task keeps streaming instead of dying at a single cap.
+	JobLogSegmentBytes int64 `json:"job_log_segment_bytes"`
+
+	// JobLogMaxTotalBytes caps all live chunks of one job (0 = unlimited).
+	// Beyond it the stream stops, the job keeps running, and dropped_chars
+	// records what the reader did not get.
+	JobLogMaxTotalBytes int64 `json:"job_log_max_total_bytes"`
+
+	// JobHeartbeatSeconds is how often the detached worker refreshes
+	// heartbeat_at. Readers treat six intervals without a pulse as stale.
+	JobHeartbeatSeconds int `json:"job_heartbeat_seconds"`
+
+	// JobStartGraceMS is how long `job start` waits for the worker to record
+	// `running`. A command that dies immediately is then reported in the same
+	// call instead of costing a second status round-trip.
+	JobStartGraceMS int `json:"job_start_grace_ms"`
+
+	// JobTimeoutMinutes is the default timeout of one job. A job that runs
+	// longer is killed and marked timed_out.
+	JobTimeoutMinutes int `json:"job_timeout_minutes"`
+
+	// JobMaxExec, JobMaxFetch, JobMaxTotal and JobFetchPerHost are soft
+	// concurrency limits counted from the store at start time. Zero disables
+	// the limit. They exist to keep a burst of builds and fetches from
+	// starving the machine (and the inference server that shares it).
+	JobMaxExec      int `json:"job_max_exec"`
+	JobMaxFetch     int `json:"job_max_fetch"`
+	JobMaxTotal     int `json:"job_max_total"`
+	JobFetchPerHost int `json:"job_fetch_per_host"`
+
+	// JobRedactTailBytes is the redaction overlap window of the live log
+	// stream: the last N bytes are held back until the next chunk arrives, so
+	// a credential split across a chunk boundary is still caught.
+	JobRedactTailBytes int64 `json:"job_redact_tail_bytes"`
+
 	// IndexReplicas is the replica count stamped on every velruna index the
 	// client creates (facts, docs, journal template). -1 (default) = auto:
 	// a lone data node gets 0 (a replica there could never assign: permanent
@@ -274,6 +329,20 @@ func DefaultConfig() *Config {
 		// Empty inherits HistoryIndexPeriod (see the field comment).
 		WorksetsHistoryIndexPeriod: "",
 		WorksetTakeoverSeconds:     3600,
+		JobsIndexName:              "velruna-jobs",
+		JobLogsIndexPrefix:         "velruna-joblogs",
+		JobKeepDays:                7,
+		JobLogKeepDays:             3,
+		JobLogSegmentBytes:         8 << 20,
+		JobLogMaxTotalBytes:        32 << 20,
+		JobHeartbeatSeconds:        5,
+		JobStartGraceMS:            500,
+		JobTimeoutMinutes:          30,
+		JobMaxExec:                 2,
+		JobMaxFetch:                4,
+		JobMaxTotal:                6,
+		JobFetchPerHost:            2,
+		JobRedactTailBytes:         8 << 10,
 		IndexReplicas:              -1,
 		FetchTimeoutSeconds:        30,
 		FetchMaxBytes:              2_000_000,
@@ -836,6 +905,20 @@ type fileConfig struct {
 	WorksetsIndexName          string   `json:"worksets_index_name"`
 	WorksetsHistoryIndexPeriod *string  `json:"worksets_history_index_period"`
 	WorksetTakeoverSeconds     *int     `json:"workset_takeover_seconds"`
+	JobsIndexName              string   `json:"jobs_index_name"`
+	JobLogsIndexPrefix         string   `json:"job_logs_index_prefix"`
+	JobKeepDays                *int     `json:"job_keep_days"`
+	JobLogKeepDays             *int     `json:"job_log_keep_days"`
+	JobLogSegmentBytes         *int64   `json:"job_log_segment_bytes"`
+	JobLogMaxTotalBytes        *int64   `json:"job_log_max_total_bytes"`
+	JobHeartbeatSeconds        *int     `json:"job_heartbeat_seconds"`
+	JobStartGraceMS            *int     `json:"job_start_grace_ms"`
+	JobTimeoutMinutes          *int     `json:"job_timeout_minutes"`
+	JobMaxExec                 *int     `json:"job_max_exec"`
+	JobMaxFetch                *int     `json:"job_max_fetch"`
+	JobMaxTotal                *int     `json:"job_max_total"`
+	JobFetchPerHost            *int     `json:"job_fetch_per_host"`
+	JobRedactTailBytes         *int64   `json:"job_redact_tail_bytes"`
 	IndexReplicas              *int     `json:"index_replicas"`
 	FetchTimeoutSeconds        *int     `json:"fetch_timeout_seconds"`
 	FetchMaxBytes              *int     `json:"fetch_max_bytes"`
@@ -969,6 +1052,54 @@ func loadFile(cfg *Config, path string) error {
 			return fmt.Errorf("config %s: workset_takeover_seconds: must be > 0, got %d", path, *c.WorksetTakeoverSeconds)
 		}
 		cfg.WorksetTakeoverSeconds = *c.WorksetTakeoverSeconds
+	}
+	if c.JobsIndexName != "" {
+		cfg.JobsIndexName = c.JobsIndexName
+	}
+	if c.JobLogsIndexPrefix != "" {
+		cfg.JobLogsIndexPrefix = c.JobLogsIndexPrefix
+	}
+	for _, item := range []struct {
+		name string
+		set  func(int)
+		val  *int
+		min  int
+	}{
+		{"job_keep_days", func(v int) { cfg.JobKeepDays = v }, c.JobKeepDays, 0},
+		{"job_log_keep_days", func(v int) { cfg.JobLogKeepDays = v }, c.JobLogKeepDays, 0},
+		{"job_heartbeat_seconds", func(v int) { cfg.JobHeartbeatSeconds = v }, c.JobHeartbeatSeconds, 1},
+		{"job_start_grace_ms", func(v int) { cfg.JobStartGraceMS = v }, c.JobStartGraceMS, 0},
+		{"job_timeout_minutes", func(v int) { cfg.JobTimeoutMinutes = v }, c.JobTimeoutMinutes, 1},
+		{"job_max_exec", func(v int) { cfg.JobMaxExec = v }, c.JobMaxExec, 0},
+		{"job_max_fetch", func(v int) { cfg.JobMaxFetch = v }, c.JobMaxFetch, 0},
+		{"job_max_total", func(v int) { cfg.JobMaxTotal = v }, c.JobMaxTotal, 0},
+		{"job_fetch_per_host", func(v int) { cfg.JobFetchPerHost = v }, c.JobFetchPerHost, 0},
+	} {
+		if item.val == nil {
+			continue
+		}
+		if *item.val < item.min {
+			return fmt.Errorf("config %s: %s: must be >= %d, got %d", path, item.name, item.min, *item.val)
+		}
+		item.set(*item.val)
+	}
+	for _, item := range []struct {
+		name string
+		set  func(int64)
+		val  *int64
+		min  int64
+	}{
+		{"job_log_segment_bytes", func(v int64) { cfg.JobLogSegmentBytes = v }, c.JobLogSegmentBytes, 64 << 10},
+		{"job_log_max_total_bytes", func(v int64) { cfg.JobLogMaxTotalBytes = v }, c.JobLogMaxTotalBytes, 0},
+		{"job_redact_tail_bytes", func(v int64) { cfg.JobRedactTailBytes = v }, c.JobRedactTailBytes, 0},
+	} {
+		if item.val == nil {
+			continue
+		}
+		if *item.val != 0 && *item.val < item.min {
+			return fmt.Errorf("config %s: %s: must be 0 or >= %d, got %d", path, item.name, item.min, *item.val)
+		}
+		item.set(*item.val)
 	}
 	if c.FetchTimeoutSeconds != nil {
 		cfg.FetchTimeoutSeconds = *c.FetchTimeoutSeconds

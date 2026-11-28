@@ -1028,3 +1028,93 @@ func TestValidateStoreURLRejectsCredentials(t *testing.T) {
 		}
 	}
 }
+
+func TestJobDefaults(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.JobsIndexName != "velruna-jobs" {
+		t.Errorf("JobsIndexName = %q, want velruna-jobs", cfg.JobsIndexName)
+	}
+	if cfg.JobLogsIndexPrefix != "velruna-joblogs" {
+		t.Errorf("JobLogsIndexPrefix = %q, want velruna-joblogs", cfg.JobLogsIndexPrefix)
+	}
+	if cfg.JobLogSegmentBytes != 8<<20 {
+		t.Errorf("JobLogSegmentBytes = %d, want 8 MiB", cfg.JobLogSegmentBytes)
+	}
+	if cfg.JobLogMaxTotalBytes != 32<<20 {
+		t.Errorf("JobLogMaxTotalBytes = %d, want 32 MiB", cfg.JobLogMaxTotalBytes)
+	}
+	if cfg.JobHeartbeatSeconds != 5 {
+		t.Errorf("JobHeartbeatSeconds = %d, want 5", cfg.JobHeartbeatSeconds)
+	}
+	if cfg.JobKeepDays != 7 || cfg.JobLogKeepDays != 3 {
+		t.Errorf("keep days = %d/%d, want 7/3", cfg.JobKeepDays, cfg.JobLogKeepDays)
+	}
+	if cfg.JobMaxExec != 2 || cfg.JobMaxFetch != 4 || cfg.JobMaxTotal != 6 || cfg.JobFetchPerHost != 2 {
+		t.Errorf("limits = %d/%d/%d/%d, want 2/4/6/2",
+			cfg.JobMaxExec, cfg.JobMaxFetch, cfg.JobMaxTotal, cfg.JobFetchPerHost)
+	}
+	if cfg.JobRedactTailBytes != 8<<10 {
+		t.Errorf("JobRedactTailBytes = %d, want 8 KiB", cfg.JobRedactTailBytes)
+	}
+}
+
+func TestLoadConfig_JobKnobs(t *testing.T) {
+	dir := t.TempDir()
+	restore := chdir(t, dir)
+	defer restore()
+	clearEnv(t)
+	fc := filepath.Join(dir, "velruna.conf")
+	if err := os.WriteFile(fc, []byte(`{
+  "opensearch_password": "pw",
+  "jobs_index_name": "jobs-x",
+  "job_heartbeat_seconds": 10,
+  "job_max_exec": 0,
+  "job_log_keep_days": 0,
+  "job_log_max_total_bytes": 0
+}`), 0644); err != nil {
+		t.Fatalf("write velruna.conf: %v", err)
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if cfg.JobsIndexName != "jobs-x" {
+		t.Errorf("JobsIndexName = %q, want jobs-x", cfg.JobsIndexName)
+	}
+	if cfg.JobHeartbeatSeconds != 10 {
+		t.Errorf("JobHeartbeatSeconds = %d, want 10", cfg.JobHeartbeatSeconds)
+	}
+	// Zero is a deliberate "off", not a missing value.
+	if cfg.JobMaxExec != 0 || cfg.JobLogKeepDays != 0 || cfg.JobLogMaxTotalBytes != 0 {
+		t.Errorf("zero knobs = %d/%d/%d, want 0/0/0",
+			cfg.JobMaxExec, cfg.JobLogKeepDays, cfg.JobLogMaxTotalBytes)
+	}
+}
+
+func TestLoadConfig_JobKnobsRejected(t *testing.T) {
+	cases := map[string]string{
+		"negative keep days":   `"job_keep_days": -1`,
+		"zero heartbeat":       `"job_heartbeat_seconds": 0`,
+		"negative grace":       `"job_start_grace_ms": -5`,
+		"zero timeout":         `"job_timeout_minutes": 0`,
+		"negative limit":       `"job_max_fetch": -2`,
+		"tiny segment":         `"job_log_segment_bytes": 1024`,
+		"negative total bytes": `"job_log_max_total_bytes": -1`,
+	}
+	for name, knob := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			restore := chdir(t, dir)
+			defer restore()
+			clearEnv(t)
+			fc := filepath.Join(dir, "velruna.conf")
+			body := "{\"opensearch_password\": \"pw\", " + knob + "}"
+			if err := os.WriteFile(fc, []byte(body), 0644); err != nil {
+				t.Fatalf("write velruna.conf: %v", err)
+			}
+			if _, err := LoadConfig(); err == nil {
+				t.Fatalf("LoadConfig accepted %s", knob)
+			}
+		})
+	}
+}
