@@ -45,6 +45,11 @@ func ProcessCmdline(pid int) ([]string, error) {
 	return nil, ErrProcessInfoUnsupported
 }
 
+// setProcessGroup is a no-op: Windows has no process groups to join, and the
+// tree is stopped through `taskkill /T` (SignalGroup) instead of a group
+// signal, so there is no SysProcAttr equivalent to set.
+func setProcessGroup(cmd *exec.Cmd) { _ = cmd }
+
 // SignalGroup terminates a process tree. Windows has no portable group signal,
 // so taskkill /T does the tree walk: the wrapper created its children normally,
 // and /F is the only reliable stop for a console process with no handler.

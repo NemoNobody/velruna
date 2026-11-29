@@ -23,8 +23,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/NemoNobody/velruna/internal/client"
@@ -285,9 +287,11 @@ func Terminate(j *model.Job, grace time.Duration) error {
 	return nil
 }
 
-// exitGrace is how long a command gets between SIGTERM and SIGKILL, both for a
-// cancel and for a timeout.
-const exitGrace = 10 * time.Second
+// exitGrace is how long a command gets between SIGTERM and SIGKILL. It is kept
+// below the grace `cancel --force` allows the whole worker, so a forced cancel
+// can still let the worker kill its child group and write the terminal record
+// before the outer SIGKILL arrives.
+const exitGrace = 5 * time.Second
 
 // killWaitLimit bounds the wait after a hard kill; a process that ignores even
 // SIGKILL must not hang the worker forever.
@@ -365,8 +369,11 @@ func RunWorker(ctx context.Context, spec *Spec) error {
 	if err := cmd.Start(); err != nil {
 		// The record says running and nothing executed: write the honest state
 		// instead of leaving a record the pulse will eventually call lost.
-		if _, ferr := c.FinishJob(keepCtx, spec.JobID, model.JobFailed, nil,
-			fmt.Sprintf("start %q: %v", spec.Argv[0], err), "", false, time.Now().UTC()); ferr != nil {
+		if _, ferr := c.FinishJob(keepCtx, spec.JobID, client.JobFinish{
+			State: model.JobFailed,
+			Error: fmt.Sprintf("start %q: %v", spec.Argv[0], err),
+			At:    time.Now().UTC(),
+		}); ferr != nil {
 			return fmt.Errorf("job worker: start %q: %v (finish: %w)", spec.Argv[0], err, ferr)
 		}
 		return fmt.Errorf("job worker: start %q: %w", spec.Argv[0], err)
@@ -375,6 +382,13 @@ func RunWorker(ctx context.Context, spec *Spec) error {
 
 	waitCh := make(chan error, 1)
 	go func() { waitCh <- cmd.Wait() }()
+
+	// `cancel --force` signals the worker's own process group. The command runs in
+	// its own group (Setpgid), so the signal reaches us and not the child: the
+	// worker must forward it, or the command would survive its supervisor.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	timeout := jobTimeout(spec, cfg)
 	var timeoutCh <-chan time.Time
@@ -410,6 +424,14 @@ loop:
 			terminateGroup(childPid, exitGrace)
 			runErr, _ = awaitWait(waitCh, killWaitLimit)
 			break loop
+		case sig := <-sigCh:
+			// A forced cancel from another process: forward it to the command's
+			// group and record the job as cancelled, not as a crash.
+			cancelled = true
+			_ = sig
+			terminateGroup(childPid, exitGrace)
+			runErr, _ = awaitWait(waitCh, killWaitLimit)
+			break loop
 		}
 	}
 	hbCancel()
@@ -419,6 +441,7 @@ loop:
 	_ = streamer.Flush()
 	var (
 		finalHash  string
+		docHashes  []string
 		collectErr error
 	)
 	for _, segment := range streamer.ClosedSegments() {
@@ -427,22 +450,40 @@ loop:
 			collectErr = cerr
 			continue
 		}
-		if hash != "" {
-			finalHash = hash
+		if hash == "" {
+			// An empty segment stores no document; there is no hash to report.
+			continue
 		}
+		docHashes = append(docHashes, hash)
+		finalHash = hash
 	}
 
+	stats := streamer.Stats()
 	state, exitCode, errText := classifyRun(runErr, timedOut, cancelled, ctxDone, timeout)
 	if collectErr != nil && errText == "" {
 		errText = "log consolidation: " + collectErr.Error()
 	}
-	if _, err := c.FinishJob(keepCtx, spec.JobID, state, exitCode, errText, finalHash, timedOut, time.Now().UTC()); err != nil {
+	if _, err := c.FinishJob(keepCtx, spec.JobID, client.JobFinish{
+		State:        state,
+		ExitCode:     exitCode,
+		Error:        errText,
+		FinalDocHash: finalHash,
+		LogSegments:  stats.Segments,
+		LogBytes:     stats.Bytes,
+		DroppedChars: stats.Dropped,
+		LogDocHashes: docHashes,
+		TimedOut:     timedOut,
+		At:           time.Now().UTC(),
+	}); err != nil {
 		return fmt.Errorf("job worker: %w", err)
 	}
 
-	// job_log_keep_days == 0 means "chunks are transient": they are deleted
-	// once the consolidated documents are durable. DeleteJobLogChunks is not
-	// part of this slice yet; when it lands, call it here.
+	// job_log_keep_days == 0 means "chunks are transient": the consolidated
+	// documents are now durable and named in the job record, so the live chunks
+	// can go. A failed consolidation keeps them — they are the only copy left.
+	if cfg.JobLogKeepDays == 0 && collectErr == nil && stats.Chunks > 0 {
+		_, _ = c.DeleteJobLogChunks(keepCtx, spec.JobID)
+	}
 	return nil
 }
 
@@ -514,11 +555,3 @@ func awaitWait(waitCh <-chan error, limit time.Duration) (error, bool) {
 		return nil, false
 	}
 }
-
-// setProcessGroup would put the command in its own process group so a group
-// signal reaches its children. Setting SysProcAttr.Setpgid needs a file per
-// platform (the field does not exist on Windows), and this slice adds none, so
-// this is a no-op: the worker still stops the direct child, and full process
-// tree cleanup is the coordinator's follow-up (internal/job/proc_unix.go /
-// proc_windows.go, called from here).
-func setProcessGroup(cmd *exec.Cmd) { _ = cmd }

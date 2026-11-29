@@ -223,6 +223,9 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.WorksetTakeoverSeconds != 3600 {
 		t.Errorf("WorksetTakeoverSeconds = %d, want default 3600", cfg.WorksetTakeoverSeconds)
 	}
+	if cfg.WorksetCursorTTLDays != 7 {
+		t.Errorf("WorksetCursorTTLDays = %d, want default 7", cfg.WorksetCursorTTLDays)
+	}
 }
 
 func TestLoadConfig_NoFileNoEnv(t *testing.T) {
@@ -547,6 +550,7 @@ func TestLoadConfig_Worksets(t *testing.T) {
   "worksets_index_name": "file-worksets",
   "worksets_history_index_period": "",
   "workset_takeover_seconds": 600,
+  "workset_cursor_ttl_days": 3,
   "history_index_period": "day"
 }`), 0644); err != nil {
 		t.Fatalf("write velruna.conf: %v", err)
@@ -567,6 +571,9 @@ func TestLoadConfig_Worksets(t *testing.T) {
 	if cfg.WorksetTakeoverSeconds != 600 {
 		t.Errorf("WorksetTakeoverSeconds = %d, want the file's 600", cfg.WorksetTakeoverSeconds)
 	}
+	if cfg.WorksetCursorTTLDays != 3 {
+		t.Errorf("WorksetCursorTTLDays = %d, want the file's 3", cfg.WorksetCursorTTLDays)
+	}
 
 	t.Setenv("VELRUNA_WORKSETS_INDEX", "env-worksets")
 	t.Setenv("VELRUNA_WORKSETS_HISTORY_PERIOD", "week")
@@ -583,6 +590,9 @@ func TestLoadConfig_Worksets(t *testing.T) {
 	}
 	if cfg.WorksetTakeoverSeconds != 120 {
 		t.Errorf("WorksetTakeoverSeconds = %d, want the env 120", cfg.WorksetTakeoverSeconds)
+	}
+	if cfg.WorksetCursorTTLDays != 3 {
+		t.Errorf("WorksetCursorTTLDays = %d, want the file's 3 (no env override)", cfg.WorksetCursorTTLDays)
 	}
 }
 
@@ -608,6 +618,38 @@ func TestLoadConfig_WorksetsBadValuesAreErrors(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("cursor ttl negative", func(t *testing.T) {
+		dir := t.TempDir()
+		restore := chdir(t, dir)
+		defer restore()
+		clearEnv(t)
+		fc := filepath.Join(dir, "velruna.conf")
+		if err := os.WriteFile(fc, []byte(`{"workset_cursor_ttl_days": -1}`), 0644); err != nil {
+			t.Fatalf("write velruna.conf: %v", err)
+		}
+		if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "workset_cursor_ttl_days") {
+			t.Fatalf("LoadConfig = %v, want a workset_cursor_ttl_days error", err)
+		}
+	})
+
+	t.Run("cursor ttl zero is off", func(t *testing.T) {
+		dir := t.TempDir()
+		restore := chdir(t, dir)
+		defer restore()
+		clearEnv(t)
+		fc := filepath.Join(dir, "velruna.conf")
+		if err := os.WriteFile(fc, []byte(`{"workset_cursor_ttl_days": 0}`), 0644); err != nil {
+			t.Fatalf("write velruna.conf: %v", err)
+		}
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.WorksetCursorTTLDays != 0 {
+			t.Errorf("WorksetCursorTTLDays = %d, want 0 (off)", cfg.WorksetCursorTTLDays)
+		}
+	})
 }
 
 // Author labels ship in every fact, so the config edge is where control

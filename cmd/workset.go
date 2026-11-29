@@ -52,20 +52,29 @@ var worksetFlags struct {
 	// list
 	listProject string
 	// add
-	addPhase string
-	addNote  string
+	addPhase    string
+	addNote     string
+	addFact     []string
+	addWorkset  []string
+	addPriority int
 	// show
-	showAfter    int
-	showBefore   int
-	showLimit    int
-	showPhases   string
-	showLiveOnly bool
-	showJournal  int
+	showAfter     int
+	showBefore    int
+	showLimit     int
+	showPhases    string
+	showLiveOnly  bool
+	showJournal   int
+	showExpand    bool
+	showDepth     int
+	showWithFacts bool
 	// phase
 	toPhase       string
 	phaseNote     string
+	phasePriority int
 	takeover      bool
 	takeoverAfter time.Duration
+	// next
+	nextTakeover bool
 	// delete
 	yes bool
 	// guard confirmation shared by create/add/phase (only one command binds it)
@@ -93,8 +102,9 @@ fact_id, and the fact's value stays in the facts index. show resolves each
 entry's fact_state (verified | obsolete | missing | unknown) so a queue cannot
 silently point at a retired fact.
 
-Phases: todo | in_progress | blocked | testing | done | cancelled. done is
-reachable only through testing; in_progress/blocked carry an ownership lock
+Phases: todo | in_progress | blocked | testing | done | cancelled | failed. done is
+reachable only through testing; failed is reached from in_progress/blocked and
+reopens only through todo/in_progress. in_progress/blocked carry an ownership lock
 that another author may break with --takeover or after the entry has been
 silent longer than workset_takeover_seconds.`,
 	}
@@ -105,6 +115,8 @@ silent longer than workset_takeover_seconds.`,
 		worksetAddCmd(),
 		worksetRemoveCmd(),
 		worksetPhaseCmd(),
+		worksetNextCmd(),
+		worksetCheckCmd(),
 		worksetRenameCmd(),
 		worksetDeleteCmd(),
 		worksetCursorCmd(),
@@ -210,7 +222,7 @@ func worksetListCmd() *cobra.Command {
 
 func worksetShowCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "show <name> [--after N] [--before N] [--limit N] [--phase P,...] [--live-only] [--journal N]",
+		Use:   "show <name> [--after N] [--before N] [--limit N] [--phase P,...] [--live-only] [--journal N] [--expand [--depth N] [--with-facts]]",
 		Short: "Show a workset's entries, presence and journal",
 		Long: `Show the entries of a workset with their fact_state, phase, owner and the
 age of the current phase. Also prints the in_progress presence line
@@ -245,6 +257,10 @@ the whole workset, not from the filtered window.`,
 				fatalErr(err)
 			}
 			phases, err := parsePhaseList(worksetFlags.showPhases)
+			if err != nil {
+				fatalErr(err)
+			}
+			depth, err := worksetExpandDepth(worksetFlags.showDepth, worksetFlags.showExpand)
 			if err != nil {
 				fatalErr(err)
 			}
@@ -286,6 +302,12 @@ the whole workset, not from the filtered window.`,
 				time.Now().UTC(), worksetTakeoverWindow(cfg)); err != nil {
 				fatalErr(err)
 			}
+			if worksetFlags.showExpand {
+				load := func(id string) (*model.Workset, error) { return c.GetWorksetByID(ctx, id) }
+				if err := printWorksetExpansion(os.Stdout, ws, depth, worksetFlags.showWithFacts, load); err != nil {
+					fatalErr(err)
+				}
+			}
 		},
 	}
 	cmd.Flags().IntVar(&worksetFlags.showAfter, "after", 0,
@@ -300,25 +322,43 @@ the whole workset, not from the filtered window.`,
 		"keep only entries whose fact is still verified (drop obsolete, missing and unknown facts)")
 	cmd.Flags().IntVar(&worksetFlags.showJournal, "journal", 0,
 		"also print the newest N journal entries (0: no journal)")
+	cmd.Flags().BoolVar(&worksetFlags.showExpand, "expand", false,
+		"also walk nested workset references (default depth 1, cap 5)")
+	cmd.Flags().IntVar(&worksetFlags.showDepth, "depth", 0,
+		"expansion depth with --expand (default 1, cap 5)")
+	cmd.Flags().BoolVar(&worksetFlags.showWithFacts, "with-facts", false,
+		"with --expand, list the facts of every child workset too")
 	return cmd
 }
 
 func worksetAddCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "add <name> <fact_id>...",
-		Short: "Add fact references to a workset",
-		Long: `Add one or more facts to a workset. The initial phase defaults to todo; done
-is accepted on purpose for reference entries (a documented exception to the
-testing-only entry rule, used when the queue lists work already finished).`,
-		Args: cobra.MinimumNArgs(2),
+		Use:   "add <name> [<fact_id>...] [--fact ID]... [--workset NAME]...",
+		Short: "Add fact or workset references to a workset",
+		Long: `Add references to a workset. Positional arguments and --fact add fact ids;
+--workset <name> adds a nested reference to another workset (resolved to its
+stable id). A mixed batch is one document write. The initial phase defaults to
+todo; done is accepted on purpose for reference entries (a documented exception
+to the testing-only entry rule, used when the queue lists work already finished).
+
+A nested reference that would close a cycle is refused before anything is
+written (v2).`,
+		Args: cobra.MinimumNArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
 			name, err := model.NormalizeName(args[0])
 			if err != nil {
 				fatalErr(err)
 			}
-			ids, err := normalizeFactIDs(args[1:])
-			if err != nil {
-				fatalErr(err)
+			rawFacts := append(append([]string{}, args[1:]...), worksetFlags.addFact...)
+			if len(rawFacts) == 0 && len(worksetFlags.addWorkset) == 0 {
+				fatalErr(errors.New("add: at least one fact id or --workset name is required"))
+			}
+			var ids []string
+			if len(rawFacts) > 0 {
+				ids, err = normalizeFactIDs(rawFacts)
+				if err != nil {
+					fatalErr(err)
+				}
 			}
 			phase, err := parsePhaseValue(worksetFlags.addPhase)
 			if err != nil {
@@ -326,6 +366,11 @@ testing-only entry rule, used when the queue lists work already finished).`,
 			}
 			if phase == "" {
 				phase = model.PhaseTodo
+			}
+			var priority *int
+			if cmd.Flags().Changed("priority") {
+				v := worksetFlags.addPriority
+				priority = &v
 			}
 			cfg, err := config.LoadConfig()
 			if err != nil {
@@ -347,9 +392,11 @@ testing-only entry rule, used when the queue lists work already finished).`,
 				fatalErr(err)
 			}
 			ws, err := c.AddEntries(ctx, name, client.WorksetAdd{
-				FactIDs: ids,
-				Note:    worksetFlags.addNote,
-				Phase:   phase,
+				FactIDs:      ids,
+				WorksetNames: worksetFlags.addWorkset,
+				Note:         worksetFlags.addNote,
+				Phase:        phase,
+				Priority:     priority,
 			})
 			if err != nil {
 				fatalErr(worksetError(err))
@@ -357,7 +404,7 @@ testing-only entry rule, used when the queue lists work already finished).`,
 			if err := writeLine(os.Stdout, worksetSummary(ws)); err != nil {
 				fatalErr(err)
 			}
-			if err := writeLine(os.Stdout, "requested: "+strconv.Itoa(len(ids))+" fact ids; already-present entries are skipped"); err != nil {
+			if err := writeLine(os.Stdout, "requested: "+strconv.Itoa(len(ids))+" fact ids, "+strconv.Itoa(len(worksetFlags.addWorkset))+" worksets; already-present entries are skipped"); err != nil {
 				fatalErr(err)
 			}
 			if s := redactionLines(redactions); s != "" {
@@ -368,8 +415,14 @@ testing-only entry rule, used when the queue lists work already finished).`,
 		},
 	}
 	cmd.Flags().StringVar(&worksetFlags.addPhase, "phase", "",
-		"initial phase (todo|in_progress|blocked|testing|done|cancelled); default todo")
+		"initial phase (todo|in_progress|blocked|testing|done|cancelled|failed); default todo")
 	cmd.Flags().StringVar(&worksetFlags.addNote, "note", "", "note stored on each added entry")
+	cmd.Flags().StringArrayVar(&worksetFlags.addFact, "fact", nil,
+		"fact id to add (repeatable; positional ids work too)")
+	cmd.Flags().StringArrayVar(&worksetFlags.addWorkset, "workset", nil,
+		"nested workset reference by name or alias (repeatable; v2)")
+	cmd.Flags().IntVar(&worksetFlags.addPriority, "priority", 0,
+		"queue priority for the added entries (larger is claimed first by workset next)")
 	cmd.Flags().BoolVar(&worksetFlags.allowSecret, "allow-secret", false,
 		"store a guard-flagged note as written (secret_guard=ask only)")
 	return cmd
@@ -435,7 +488,12 @@ the configured value is used when the flag is omitted).`,
 				fatalErr(err)
 			}
 			if to == "" {
-				fatalErr(errors.New("--to is required (todo|in_progress|blocked|testing|done|cancelled)"))
+				fatalErr(errors.New("--to is required (todo|in_progress|blocked|testing|done|cancelled|failed)"))
+			}
+			var priority *int
+			if cmd.Flags().Changed("priority") {
+				v := worksetFlags.phasePriority
+				priority = &v
 			}
 			if worksetFlags.takeoverAfter < 0 {
 				fatalErr(fmt.Errorf("--takeover-after must be > 0 when set (got %s); omit it to use workset_takeover_seconds", worksetFlags.takeoverAfter))
@@ -471,6 +529,7 @@ the configured value is used when the flag is omitted).`,
 				Note:     worksetFlags.phaseNote,
 				By:       labels.Author,
 				Takeover: worksetFlags.takeover,
+				Priority: priority,
 			})
 			if err != nil {
 				fatalErr(worksetError(err))
@@ -489,8 +548,10 @@ the configured value is used when the flag is omitted).`,
 		},
 	}
 	cmd.Flags().StringVar(&worksetFlags.toPhase, "to", "",
-		"target phase (todo|in_progress|blocked|testing|done|cancelled)")
+		"target phase (todo|in_progress|blocked|testing|done|cancelled|failed)")
 	cmd.Flags().StringVar(&worksetFlags.phaseNote, "note", "", "reason for the move (stored in the journal)")
+	cmd.Flags().IntVar(&worksetFlags.phasePriority, "priority", 0,
+		"also set the entry priority (larger is claimed first by workset next)")
 	cmd.Flags().BoolVar(&worksetFlags.allowSecret, "allow-secret", false,
 		"store a guard-flagged note as written (secret_guard=ask only)")
 	cmd.Flags().BoolVar(&worksetFlags.takeover, "takeover", false,
@@ -498,6 +559,230 @@ the configured value is used when the flag is omitted).`,
 	cmd.Flags().DurationVar(&worksetFlags.takeoverAfter, "takeover-after", 0,
 		"override the staleness window for this call, e.g. 90s (0: workset_takeover_seconds)")
 	return cmd
+}
+
+// worksetNextCmd claims the next queue entry. The pop is atomic (CAS): two
+// agents calling next get two different entries, or one gets the entry and the
+// other an empty queue — never the same row. An empty queue exits 0 with a
+// clear message: it is a normal state, not a failure.
+func worksetNextCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "next <name> [--takeover]",
+		Short: "Claim the next queue entry atomically",
+		Long: `Claim the first todo entry and move it to in_progress owned by author@host.
+The order is priority (larger first), then added_at (oldest first). A CAS
+conflict re-reads and retries, so two concurrent callers never win the same
+entry; the loser takes the next one or sees an empty queue.
+
+An empty queue prints "queue empty" and exits 0. --takeover extends the
+candidate set to in_progress/blocked entries when no todo row remains (the
+repair hatch for a queue wedged behind a vanished claim).`,
+		Args: cobra.ExactArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			name, err := model.NormalizeName(args[0])
+			if err != nil {
+				fatalErr(err)
+			}
+			ctx := context.Background()
+			c, labels, err := newWorksetClient(ctx)
+			if err != nil {
+				fatalErr(err)
+			}
+			ws, entry, err := c.NextEntry(ctx, name, labels.Author, labels.Host, worksetFlags.nextTakeover)
+			if errors.Is(err, client.ErrWorksetEmpty) {
+				if werr := writeLine(os.Stdout, "queue empty: workset "+strconv.Quote(name)+" has no todo entry to claim"); werr != nil {
+					fatalErr(werr)
+				}
+				return
+			}
+			if err != nil {
+				fatalErr(worksetError(err))
+			}
+			if werr := writeLine(os.Stdout, worksetSummary(ws)); werr != nil {
+				fatalErr(werr)
+			}
+			owner := model.CursorKey(labels.Author, labels.Host)
+			line := "claimed: " + worksetRefLabel(*entry) + " phase=" + string(entry.Phase) + " owner=" + displaySafe(owner, false)
+			if entry.Attempts > 0 {
+				line += " attempts=" + strconv.Itoa(entry.Attempts)
+			}
+			if err := writeLine(os.Stdout, line); err != nil {
+				fatalErr(err)
+			}
+		},
+	}
+	cmd.Flags().BoolVar(&worksetFlags.nextTakeover, "takeover", false,
+		"claim an in_progress/blocked entry when no todo row remains")
+	return cmd
+}
+
+// worksetCheckCmd walks a workset read-only and reports integrity findings.
+// Findings exit 1 so a script can gate on it; a clean walk exits 0.
+func worksetCheckCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "check <name>",
+		Short: "Read-only integrity check of a workset and its nested references",
+		Long: `Walk the workset and its nested workset references without writing anything.
+Report cycles, dangling workset links, references to missing facts and
+duplicate references, with the chain that reaches each finding and the
+workset that owns the broken link. Exit 1 when anything is found, 0 on a
+clean workset.`,
+		Args: cobra.ExactArgs(1),
+		Run: func(cmd *cobra.Command, args []string) {
+			name, err := model.NormalizeName(args[0])
+			if err != nil {
+				fatalErr(err)
+			}
+			ctx := context.Background()
+			c, _, err := newWorksetClient(ctx)
+			if err != nil {
+				fatalErr(err)
+			}
+			rep, err := c.CheckWorkset(ctx, name)
+			if err != nil {
+				fatalErr(worksetError(err))
+			}
+			if err := writeLine(os.Stdout, worksetCheckText(rep)); err != nil {
+				fatalErr(err)
+			}
+			if code := worksetCheckExit(rep); code != 0 {
+				fatalErr(fmt.Errorf("workset check: %d finding(s) in %q", len(rep.Findings), name))
+			}
+		},
+	}
+	return cmd
+}
+
+// worksetCheckExit maps a report to the process exit code: 1 on findings, 0 on
+// a clean walk. It is a pure helper so the contract is testable without
+// os.Exit.
+func worksetCheckExit(rep *client.WorksetCheckReport) int {
+	if rep == nil || len(rep.Findings) == 0 {
+		return 0
+	}
+	return 1
+}
+
+// worksetCheckText renders the check report: the walked size, then one line
+// per finding with kind, owner, reference, chain and detail.
+func worksetCheckText(rep *client.WorksetCheckReport) string {
+	if rep == nil {
+		return "check: no report"
+	}
+	var b strings.Builder
+	b.WriteString("checked: ")
+	b.WriteString(strconv.Itoa(rep.Worksets))
+	b.WriteString(" worksets, ")
+	b.WriteString(strconv.Itoa(rep.Entries))
+	b.WriteString(" entries; findings: ")
+	b.WriteString(strconv.Itoa(len(rep.Findings)))
+	b.WriteString("\n")
+	if len(rep.Findings) == 0 {
+		b.WriteString("clean: no cycles, dangling references, missing facts or duplicates\n")
+		return b.String()
+	}
+	for _, f := range rep.Findings {
+		b.WriteString("- ")
+		b.WriteString(f.Kind)
+		b.WriteString(": parent=")
+		b.WriteString(displaySafe(f.Parent, false))
+		b.WriteString(" ref=")
+		b.WriteString(displaySafe(f.Ref, false))
+		if len(f.Chain) > 0 {
+			b.WriteString(" chain=")
+			b.WriteString(displaySafe(strings.Join(f.Chain, " -> "), false))
+		}
+		if f.Detail != "" {
+			b.WriteString(": ")
+			b.WriteString(displaySafe(f.Detail, false))
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// worksetExpandDepth resolves --depth: 0 means the default 1, anything above
+// the cap is clamped, and a negative value is a caller error.
+func worksetExpandDepth(depth int, expand bool) (int, error) {
+	if depth < 0 {
+		return 0, fmt.Errorf("--depth must be >= 0 (got %d); omit it for the default 1", depth)
+	}
+	if !expand {
+		return 0, nil
+	}
+	if depth == 0 {
+		return 1, nil
+	}
+	if depth > 5 {
+		return 5, nil
+	}
+	return depth, nil
+}
+
+// printWorksetExpansion renders the nested workset tree under a show call. The
+// visited set is shared across levels, so a cycle (which add refuses, but an
+// older document may carry) prints as "already shown" instead of looping
+// forever; depth is capped by worksetExpandDepth. load resolves one child by
+// its stable id (injected so the walker is testable without a store).
+func printWorksetExpansion(w io.Writer, root *model.Workset, depth int, withFacts bool, load func(string) (*model.Workset, error)) error {
+	visited := map[string]bool{root.ID: true}
+	current := []*model.Workset{root}
+	var b strings.Builder
+	for level := 1; level <= depth && len(current) > 0; level++ {
+		var next []*model.Workset
+		indent := strings.Repeat("  ", level-1)
+		for _, ws := range current {
+			for _, e := range ws.Entries {
+				if e.EffectiveKind() != model.KindWorkset || e.WorksetID == "" {
+					continue
+				}
+				child, err := load(e.WorksetID)
+				if errors.Is(err, client.ErrWorksetNotFound) {
+					b.WriteString(indent + "child: " + displaySafe(e.WorksetID, false) + " (missing)\n")
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				if visited[child.ID] {
+					b.WriteString(indent + "child: " + displaySafe(child.Name, false) + " (already shown: cycle or shared child)\n")
+					continue
+				}
+				visited[child.ID] = true
+				b.WriteString(indent + "child: " + displaySafe(child.Name, false) + "  project: " + displaySafe(child.Project, false) +
+					"  id: " + displaySafe(child.ID, false) + "  entries: " + strconv.Itoa(len(child.Entries)) + "  phases: " +
+					worksetPhaseCounts(child.Entries) + "\n")
+				if withFacts {
+					for _, fe := range child.Entries {
+						b.WriteString(indent + "    " + displaySafe(worksetRefLabel(fe), false) + " " + string(fe.Phase) + "\n")
+					}
+				}
+				next = append(next, child)
+			}
+		}
+		current = next
+	}
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+// worksetPhaseCounts renders the phase tally of a child workset, in the
+// canonical phase order and omitting zero counts.
+func worksetPhaseCounts(entries []model.Entry) string {
+	counts := make(map[model.Phase]int, len(entries))
+	for _, e := range entries {
+		counts[e.Phase]++
+	}
+	parts := make([]string, 0, len(counts))
+	for _, p := range model.AllPhases() {
+		if counts[p] > 0 {
+			parts = append(parts, string(p)+"="+strconv.Itoa(counts[p]))
+		}
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, " ")
 }
 
 func worksetRenameCmd() *cobra.Command {
@@ -912,7 +1197,7 @@ func worksetWindow(entries []model.Entry, states map[string]string, phases []mod
 		if len(phaseSet) > 0 && !phaseSet[e.Phase] {
 			continue
 		}
-		state := states[e.FactID]
+		state := states[e.RefID()]
 		if state == "" {
 			// The store answers every requested id, so an absent answer is a
 			// partial read, not a verified fact: never let it pass live-only.
@@ -936,35 +1221,69 @@ func worksetWindow(entries []model.Entry, states map[string]string, phases []mod
 	return rows
 }
 
-// worksetStates loads fact_state for the entries with one store call (the
-// state of a fact is computed at read time, never stored in the workset). The
-// batch is capped at worksetStateReadCap distinct ids: ids beyond the cap are
-// left out of the map, which the renderers show as unknown.
+// worksetStates loads fact_state for the entries with one store call per kind
+// (the state of a fact or workset is computed at read time, never stored in the
+// workset). A fact and a nested workset reference resolve against their own
+// index; the merged map is keyed by RefID. The batch is capped at
+// worksetStateReadCap distinct references: ids beyond the cap are left out of
+// the map, which the renderers show as unknown.
 func worksetStates(ctx context.Context, c *client.Client, entries []model.Entry) (map[string]string, error) {
 	if len(entries) == 0 {
 		return nil, nil
 	}
-	ids := make([]string, 0, len(entries))
+	factIDs := make([]string, 0, len(entries))
+	worksetIDs := make([]string, 0, len(entries))
 	seen := make(map[string]struct{}, len(entries))
+	count := 0
 	for _, e := range entries {
-		if len(ids) >= worksetStateReadCap {
+		if count >= worksetStateReadCap {
 			break
 		}
-		if _, dup := seen[e.FactID]; dup {
+		key := string(e.EffectiveKind()) + ":" + e.RefID()
+		if _, dup := seen[key]; dup {
 			continue
 		}
-		seen[e.FactID] = struct{}{}
-		ids = append(ids, e.FactID)
+		if e.RefID() == "" {
+			continue
+		}
+		seen[key] = struct{}{}
+		count++
+		if e.EffectiveKind() == model.KindWorkset {
+			worksetIDs = append(worksetIDs, e.WorksetID)
+			continue
+		}
+		factIDs = append(factIDs, e.FactID)
 	}
-	raw, err := c.FactStates(ctx, ids)
+	out := make(map[string]string, count)
+	raw, err := c.FactStates(ctx, factIDs)
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]string, len(raw))
 	for id, st := range raw {
 		out[id] = string(st)
 	}
+	if len(worksetIDs) > 0 {
+		wraw, werr := c.WorksetStates(ctx, worksetIDs)
+		if werr != nil {
+			return nil, werr
+		}
+		for id, st := range wraw {
+			out[id] = string(st)
+		}
+	}
 	return out, nil
+}
+
+// worksetRefLabel renders an entry reference for the table: a bare fact id or
+// a workset:<id> label so the two kinds cannot be mistaken for each other.
+func worksetRefLabel(e model.Entry) string {
+	if e.EffectiveKind() == model.KindWorkset {
+		if e.WorksetID == "" {
+			return "workset:(empty)"
+		}
+		return "workset:" + e.WorksetID
+	}
+	return e.FactID
 }
 
 // worksetSummary is the one-line header shared by every command and by list.
@@ -1055,7 +1374,7 @@ func worksetTable(rows []worksetRow, now time.Time, takeoverAfter time.Duration)
 		}
 		b.WriteString(padRight(strconv.Itoa(r.Index), 4))
 		b.WriteString("  ")
-		b.WriteString(padRight(displaySafe(r.Entry.FactID, false), 26))
+		b.WriteString(padRight(displaySafe(worksetRefLabel(r.Entry), false), 26))
 		b.WriteString("  ")
 		b.WriteString(padRight(r.State, 9))
 		b.WriteString("  ")
@@ -1160,7 +1479,7 @@ func worksetSelfVerifiedIDs(rows []worksetRow, journal []model.WorksetJournalEnt
 	ids := make([]string, 0, len(rows))
 	for _, r := range rows {
 		if worksetSelfVerified(r.Entry, journal) {
-			ids = append(ids, displaySafe(r.Entry.FactID, false))
+			ids = append(ids, displaySafe(r.Entry.RefID(), false))
 		}
 	}
 	return ids
@@ -1180,7 +1499,7 @@ func worksetSelfVerified(e model.Entry, journal []model.WorksetJournalEntry) boo
 	lastBy := ""
 	var lastAt time.Time
 	for _, j := range journal {
-		if j.FactID != e.FactID {
+		if j.FactID != e.RefID() {
 			continue
 		}
 		if j.To != model.PhaseTesting && j.To != model.PhaseInProgress {

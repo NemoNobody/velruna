@@ -294,6 +294,7 @@ func runMCPServer(confPath string) error {
 	}, s.searchDocs)
 
 	registerWorksetTools(srv, s)
+	registerJobTools(srv, s)
 
 	err := srv.Run(context.Background(), &mcp.StdioTransport{})
 	if errors.Is(err, io.EOF) {

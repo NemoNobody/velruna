@@ -1,0 +1,83 @@
+package job
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/NemoNobody/velruna/internal/config"
+)
+
+// GCStore is the slice of the job store a sweep needs. It is deliberately
+// narrow: the sweep decides the thresholds, the store does the deletion, so a
+// test fake is a few slices instead of an OpenSearch server.
+type GCStore interface {
+	PruneTerminalJobs(ctx context.Context, olderThan time.Time, dryRun bool) ([]string, error)
+	DeleteJobLogIndicesBefore(ctx context.Context, cutoff time.Time) ([]string, error)
+}
+
+// jobLogIndexLister is an optional capability of a GCStore: list the indices a
+// sweep would remove without removing them. Without it a dry run can only stay
+// silent about indices (deleting during a dry run would be far worse than an
+// empty plan), so the client implements it and the sweep uses it when present.
+type jobLogIndexLister interface {
+	JobLogIndicesBefore(ctx context.Context, cutoff time.Time) ([]string, error)
+}
+
+// GCReport is the plan a sweep executed (or, in a dry run, would execute).
+type GCReport struct {
+	Jobs       []string
+	LogIndices []string
+	DryRun     bool
+}
+
+// Sweep retires old terminal job records and old live-log indices according to
+// the configured retention. Zero means "keep forever" for both knobs: a zero
+// must never be read as "clean everything now". The immediate chunk cleanup
+// after a successful consolidation belongs to the worker, not to a sweep.
+func Sweep(ctx context.Context, store GCStore, cfg *config.Config, now time.Time, dryRun bool) (GCReport, error) {
+	report := GCReport{DryRun: dryRun}
+	if store == nil {
+		return report, fmt.Errorf("job gc: nil store")
+	}
+	if cfg == nil {
+		return report, fmt.Errorf("job gc: nil config")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	now = now.UTC()
+
+	if cfg.JobKeepDays > 0 {
+		cutoff := now.AddDate(0, 0, -cfg.JobKeepDays)
+		jobs, err := store.PruneTerminalJobs(ctx, cutoff, dryRun)
+		if err != nil {
+			return report, fmt.Errorf("job gc: prune terminal jobs: %w", err)
+		}
+		report.Jobs = jobs
+	}
+
+	if cfg.JobLogKeepDays > 0 {
+		cutoff := now.AddDate(0, 0, -cfg.JobLogKeepDays)
+		var (
+			names []string
+			err   error
+		)
+		if dryRun {
+			if lister, ok := store.(jobLogIndexLister); ok {
+				names, err = lister.JobLogIndicesBefore(ctx, cutoff)
+			}
+			if err != nil {
+				return report, fmt.Errorf("job gc: plan job log indices: %w", err)
+			}
+		} else {
+			names, err = store.DeleteJobLogIndicesBefore(ctx, cutoff)
+			if err != nil {
+				return report, fmt.Errorf("job gc: delete job log indices: %w", err)
+			}
+		}
+		report.LogIndices = names
+	}
+
+	return report, nil
+}

@@ -112,6 +112,11 @@ type Config struct {
 	// ownership lock entirely.
 	WorksetTakeoverSeconds int `json:"workset_takeover_seconds"`
 
+	// WorksetCursorTTLDays is the lazy cursor expiry: a cursor untouched for
+	// longer is dropped by the next mutation of the workset. 0 disables the
+	// expiry; a negative value is a config error.
+	WorksetCursorTTLDays int `json:"workset_cursor_ttl_days"`
+
 	// JobsIndexName is the index holding async job records, one document per
 	// job. Separate from the facts index on purpose: a job is a process
 	// lifecycle row with its own retention, not a remembered fact.
@@ -329,6 +334,7 @@ func DefaultConfig() *Config {
 		// Empty inherits HistoryIndexPeriod (see the field comment).
 		WorksetsHistoryIndexPeriod: "",
 		WorksetTakeoverSeconds:     3600,
+		WorksetCursorTTLDays:       7,
 		JobsIndexName:              "velruna-jobs",
 		JobLogsIndexPrefix:         "velruna-joblogs",
 		JobKeepDays:                7,
@@ -905,6 +911,7 @@ type fileConfig struct {
 	WorksetsIndexName          string   `json:"worksets_index_name"`
 	WorksetsHistoryIndexPeriod *string  `json:"worksets_history_index_period"`
 	WorksetTakeoverSeconds     *int     `json:"workset_takeover_seconds"`
+	WorksetCursorTTLDays       *int     `json:"workset_cursor_ttl_days"`
 	JobsIndexName              string   `json:"jobs_index_name"`
 	JobLogsIndexPrefix         string   `json:"job_logs_index_prefix"`
 	JobKeepDays                *int     `json:"job_keep_days"`
@@ -1052,6 +1059,12 @@ func loadFile(cfg *Config, path string) error {
 			return fmt.Errorf("config %s: workset_takeover_seconds: must be > 0, got %d", path, *c.WorksetTakeoverSeconds)
 		}
 		cfg.WorksetTakeoverSeconds = *c.WorksetTakeoverSeconds
+	}
+	if c.WorksetCursorTTLDays != nil {
+		if *c.WorksetCursorTTLDays < 0 {
+			return fmt.Errorf("config %s: workset_cursor_ttl_days: must be >= 0 (0 disables the expiry), got %d", path, *c.WorksetCursorTTLDays)
+		}
+		cfg.WorksetCursorTTLDays = *c.WorksetCursorTTLDays
 	}
 	if c.JobsIndexName != "" {
 		cfg.JobsIndexName = c.JobsIndexName

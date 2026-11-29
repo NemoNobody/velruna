@@ -96,6 +96,7 @@ func buildJobsProperties() map[string]interface{} {
 		"heartbeat_at":       map[string]interface{}{"type": "date"},
 		"heartbeat_interval": map[string]interface{}{"type": "integer"},
 		"cancel_requested":   map[string]interface{}{"type": "boolean"},
+		"over_limit":         map[string]interface{}{"type": "boolean"},
 		"created_at":         map[string]interface{}{"type": "date"},
 		"started_at":         map[string]interface{}{"type": "date"},
 		"finished_at":        map[string]interface{}{"type": "date"},

@@ -108,6 +108,8 @@ var wantTools = []string{
 	"velruna_workset_create", "velruna_workset_list", "velruna_workset_show",
 	"velruna_workset_add", "velruna_workset_remove", "velruna_workset_phase",
 	"velruna_workset_rename", "velruna_workset_delete", "velruna_workset_cursor",
+	"velruna_workset_next",
+	"velruna_job_start", "velruna_job_status", "velruna_job_log", "velruna_job_cancel",
 }
 
 func TestMCPServerExposesAllTools(t *testing.T) {

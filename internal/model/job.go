@@ -192,6 +192,11 @@ type Job struct {
 	LogDocHashes []string `json:"log_doc_hashes,omitempty"`
 	FinalDocHash string   `json:"final_doc_hash,omitempty"`
 
+	// OverLimit records that the job was started past a soft concurrency limit
+	// with an explicit override. It is kept in the record so `job status` shows
+	// the override later instead of hiding it in one call's output.
+	OverLimit bool `json:"over_limit,omitempty"`
+
 	SchemaV int `json:"schema_v"`
 }
 

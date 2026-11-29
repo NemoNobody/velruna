@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -57,6 +60,7 @@ func worksetTestConfig(cfg *config.Config) {
 	cfg.WorksetsIndexName = worksetTestIndex
 	cfg.HistoryIndexPeriod = "month"
 	cfg.WorksetTakeoverSeconds = 3600
+	cfg.WorksetCursorTTLDays = 7
 	cfg.Author = "tester"
 }
 
@@ -66,6 +70,10 @@ func worksetTestConfig(cfg *config.Config) {
 func worksetPrelude(r recordedRequest) (status int, body string, ok bool) {
 	if r.Method == http.MethodGet && r.Path == "/_security/authinfo" {
 		return http.StatusNotFound, `{"status":404,"error":"security plugin disabled"}`, true
+	}
+	if r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_mapping" {
+		// Most workset tests exercise v2 writes: the marker already matches.
+		return http.StatusOK, `{"velruna-worksets":{"mappings":{"_meta":{"velruna_worksets_schema":2}}}}`, true
 	}
 	if strings.HasPrefix(r.Path, "/_ingest/pipeline/") {
 		if r.Method == http.MethodGet {
@@ -193,8 +201,8 @@ func fieldType(t *testing.T, props map[string]interface{}, name string) string {
 // exact term lookup would miss).
 func TestWorksetIndexBodies(t *testing.T) {
 	wsBody := buildWorksetsIndexBody(0)
-	if got := mappingMeta(t, wsBody)["velruna_worksets_schema"]; got != 1 {
-		t.Errorf("worksets _meta[velruna_worksets_schema] = %v, want 1", got)
+	if got := mappingMeta(t, wsBody)["velruna_worksets_schema"]; got != 2 {
+		t.Errorf("worksets _meta[velruna_worksets_schema] = %v, want 2", got)
 	}
 	props := mappingProps(t, wsBody)
 	wantTypes := map[string]string{
@@ -207,6 +215,7 @@ func TestWorksetIndexBodies(t *testing.T) {
 		"created_by": "keyword",
 		"updated_by": "keyword",
 		"version":    "long",
+		"schema_v":   "integer",
 		"entries":    "object",
 		"cursors":    "object",
 	}
@@ -767,47 +776,160 @@ func TestWorksetSetCursorRetriesCAS(t *testing.T) {
 }
 
 // TestWorksetSchemaVersion pins the schema-marker policy: a newer marker is
-// refused before any write, while an older or absent marker is adoptable and
-// an unreadable mapping is not a verdict.
+// refused before any write; an older/absent marker is reconciled with a PUT
+// whose body carries ONLY _meta; a refused reconcile leaves v1 working but
+// blocks v2 (RequireWorksetV2).
 func TestWorksetSchemaVersion(t *testing.T) {
-	cases := []struct {
-		name    string
-		status  int
-		body    string
-		wantErr bool
+	t.Run("newer is refused", func(t *testing.T) {
+		c, _ := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+			if r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_mapping" {
+				return http.StatusOK, `{"velruna-worksets":{"mappings":{"_meta":{"velruna_worksets_schema":3}}}}`
+			}
+			return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+		})
+		if err := c.ensureWorksetSchemaVersion(context.Background()); err == nil || !strings.Contains(err.Error(), "newer velruna") {
+			t.Fatalf("err = %v, want a newer-schema refusal", err)
+		}
+	})
+
+	t.Run("current is adopted without a write", func(t *testing.T) {
+		c, fake := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+			if r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_mapping" {
+				return http.StatusOK, `{"velruna-worksets":{"mappings":{"_meta":{"velruna_worksets_schema":2}}}}`
+			}
+			return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+		})
+		if err := c.ensureWorksetSchemaVersion(context.Background()); err != nil {
+			t.Fatalf("ensureWorksetSchemaVersion: %v", err)
+		}
+		if err := c.RequireWorksetV2(context.Background()); err != nil {
+			t.Fatalf("RequireWorksetV2 on a v2 store: %v", err)
+		}
+		if puts := fake.requestsFor(http.MethodPut, "/"+worksetTestIndex+"/_mapping"); len(puts) != 0 {
+			t.Errorf("a current marker was re-written (%d PUTs)", len(puts))
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		body   string
+		status int
 	}{
-		{name: "newer is refused", status: http.StatusOK,
-			body: `{"velruna-worksets":{"mappings":{"_meta":{"velruna_worksets_schema":2}}}}`, wantErr: true},
-		{name: "current is adopted", status: http.StatusOK,
-			body: `{"velruna-worksets":{"mappings":{"_meta":{"velruna_worksets_schema":1}}}}`},
-		{name: "older is adopted", status: http.StatusOK,
-			body: `{"velruna-worksets":{"mappings":{"_meta":{"velruna_worksets_schema":0}}}}`},
-		{name: "absent is adopted", status: http.StatusOK,
-			body: `{"velruna-worksets":{"mappings":{"properties":{"name":{"type":"keyword"}}}}}`},
-		{name: "index absent is adoptable", status: http.StatusNotFound,
-			body: `{"status":404}`},
-		{name: "unreadable is not a verdict", status: http.StatusForbidden,
-			body: `{"status":403}`},
-	}
-	for _, tc := range cases {
+		{name: "older is reconciled", body: `{"velruna-worksets":{"mappings":{"_meta":{"velruna_worksets_schema":1}}}}`, status: http.StatusOK},
+		{name: "absent is reconciled", body: `{"velruna-worksets":{"mappings":{"properties":{"name":{"type":"keyword"}}}}}`, status: http.StatusOK},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, _ := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
-				if r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_mapping" {
+			c, fake := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+				switch {
+				case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_mapping":
 					return tc.status, tc.body
+				case r.Method == http.MethodPut && r.Path == "/"+worksetTestIndex+"/_mapping":
+					return http.StatusOK, `{"acknowledged":true}`
 				}
 				return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
 			})
-			err := c.ensureWorksetSchemaVersion(context.Background())
-			if tc.wantErr {
-				if err == nil || !strings.Contains(err.Error(), "newer velruna") {
-					t.Fatalf("err = %v, want a newer-schema refusal", err)
-				}
-				return
-			}
-			if err != nil {
+			if err := c.ensureWorksetSchemaVersion(context.Background()); err != nil {
 				t.Fatalf("ensureWorksetSchemaVersion: %v", err)
 			}
+			puts := fake.requestsFor(http.MethodPut, "/"+worksetTestIndex+"/_mapping")
+			if len(puts) != 1 {
+				t.Fatalf("mapping PUTs = %d, want 1", len(puts))
+			}
+			// The body must carry only _meta: adding a field on a read path
+			// would make a v1 index drift silently.
+			if puts[0].Body != `{"_meta":{"velruna_worksets_schema":2}}` {
+				t.Errorf("mapping PUT body = %s, want only the _meta marker", puts[0].Body)
+			}
+			if err := c.RequireWorksetV2(context.Background()); err != nil {
+				t.Fatalf("RequireWorksetV2 after reconcile: %v", err)
+			}
 		})
+	}
+
+	t.Run("index absent is created with this schema", func(t *testing.T) {
+		c, fake := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+			if r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_mapping" {
+				return http.StatusNotFound, `{"status":404}`
+			}
+			return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+		})
+		if err := c.RequireWorksetV2(context.Background()); err != nil {
+			t.Fatalf("RequireWorksetV2 on an absent index: %v", err)
+		}
+		if puts := fake.requestsFor(http.MethodPut, "/"+worksetTestIndex+"/_mapping"); len(puts) != 0 {
+			t.Errorf("an absent index was reconciled with %d PUTs", len(puts))
+		}
+	})
+
+	t.Run("unreadable mapping is not a v1 verdict but blocks v2", func(t *testing.T) {
+		c, _ := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+			if r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_mapping" {
+				return http.StatusForbidden, `{"status":403}`
+			}
+			return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+		})
+		if err := c.ensureWorksetSchemaVersion(context.Background()); err != nil {
+			t.Fatalf("v1 read path must keep working: %v", err)
+		}
+		if err := c.RequireWorksetV2(context.Background()); !errors.Is(err, ErrWorksetV2) {
+			t.Fatalf("RequireWorksetV2 = %v, want ErrWorksetV2", err)
+		}
+	})
+
+	t.Run("refused mapping PUT fails v2 closed but leaves v1 working", func(t *testing.T) {
+		c, fake := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+			switch {
+			case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_mapping":
+				return http.StatusOK, `{"velruna-worksets":{"mappings":{"_meta":{"velruna_worksets_schema":1}}}}`
+			case r.Method == http.MethodPut && r.Path == "/"+worksetTestIndex+"/_mapping":
+				return http.StatusForbidden, `{"status":403,"error":{"type":"security_exception"}}`
+			}
+			return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+		})
+		if err := c.ensureWorksetSchemaVersion(context.Background()); err != nil {
+			t.Fatalf("EnsureWorksetIndexes path must not fail for v1: %v", err)
+		}
+		if len(fake.requestsFor(http.MethodPut, "/"+worksetTestIndex+"/_mapping")) != 1 {
+			t.Fatal("the reconciliation PUT was not attempted")
+		}
+		err := c.RequireWorksetV2(context.Background())
+		if !errors.Is(err, ErrWorksetV2) {
+			t.Fatalf("RequireWorksetV2 = %v, want ErrWorksetV2", err)
+		}
+		for _, want := range []string{"grant mapping write", "schema v2"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("fail-closed error missing %q: %v", want, err)
+			}
+		}
+	})
+}
+
+// TestWorksetOldDocumentReadsWithoutMigration pins the additive v2 change: a
+// document written before kind/schema_v decodes as a plain fact reference.
+func TestWorksetOldDocumentReadsWithoutMigration(t *testing.T) {
+	old := `{"id":"ws-1","name":"p2","project":"p","version":1,` +
+		`"entries":[{"fact_id":"f1","phase":"todo","phase_at":"2026-01-01T00:00:00Z","added_at":"2026-01-01T00:00:00Z","added_by":"alice"}]}`
+	c, _ := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+		if code, body, ok := worksetPrelude(r); ok {
+			return code, body
+		}
+		switch {
+		case r.Method == http.MethodPost && r.Path == "/"+worksetTestIndex+"/_search":
+			return http.StatusOK, `{"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_index":"velruna-worksets","_id":"ws-1","_source":` + old + `}]}}`
+		case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_doc/ws-1":
+			return http.StatusOK, `{"_index":"velruna-worksets","_id":"ws-1","_seq_no":1,"_primary_term":1,"found":true,"_source":` + old + `}`
+		}
+		return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+	})
+	ws, err := c.GetWorkset(context.Background(), "p2")
+	if err != nil {
+		t.Fatalf("GetWorkset: %v", err)
+	}
+	if ws.SchemaV != 0 {
+		t.Errorf("schema_v = %d, want the zero (pre-v2) value", ws.SchemaV)
+	}
+	if len(ws.Entries) != 1 || ws.Entries[0].EffectiveKind() != model.KindFact || ws.Entries[0].RefID() != "f1" {
+		t.Fatalf("old entry did not read as a fact reference: %#v", ws.Entries)
 	}
 }
 
@@ -913,5 +1035,451 @@ func TestFactStates(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("fact-states body missing %s: %s", want, body)
 		}
+	}
+}
+
+// TestWorksetNextConcurrentOneWinner runs two real concurrent claims against a
+// stateful fake that enforces if_seq_no: exactly one call wins the entry, the
+// other re-reads, sees the claim and reports an empty queue.
+func TestWorksetNextConcurrentOneWinner(t *testing.T) {
+	now := time.Now().UTC()
+	var mu sync.Mutex
+	seq := 1
+	doc := model.Workset{ID: "ws-1", Name: "p2", Project: "p", Version: 1,
+		Entries: []model.Entry{{FactID: "f1", Phase: model.PhaseTodo, AddedAt: now}}}
+	c, _ := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+		if code, body, ok := worksetPrelude(r); ok {
+			return code, body
+		}
+		switch {
+		case r.Method == http.MethodPost && r.Path == "/"+worksetTestIndex+"/_search":
+			return worksetSearchResponse(model.Workset{ID: "ws-1"})
+		case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_doc/ws-1":
+			mu.Lock()
+			d, s := doc, seq
+			mu.Unlock()
+			return worksetDocResponse(d, s, 1)
+		case r.Method == http.MethodPut && r.Path == "/"+worksetTestIndex+"/_doc/ws-1":
+			mu.Lock()
+			defer mu.Unlock()
+			if r.Query.Get("if_seq_no") != strconv.Itoa(seq) {
+				return http.StatusConflict, casConflictBody
+			}
+			var incoming model.Workset
+			if err := json.Unmarshal([]byte(r.Body), &incoming); err != nil {
+				return http.StatusBadRequest, `{"error":"bad body"}`
+			}
+			doc = incoming
+			seq++
+			return http.StatusOK, `{"result":"updated"}`
+		}
+		return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+	})
+
+	var wins int32
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, entry, err := c.NextEntry(context.Background(), "p2", "tester", "box", false)
+			if err == nil && entry != nil {
+				atomic.AddInt32(&wins, 1)
+			}
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil && !errors.Is(err, ErrWorksetEmpty) {
+			t.Errorf("unexpected error from a concurrent next: %v", err)
+		}
+	}
+	if got := atomic.LoadInt32(&wins); got != 1 {
+		t.Fatalf("winners = %d, want exactly 1", got)
+	}
+}
+
+// claimOwnerFor normalizes a stored claim for a lock comparison: an author@host
+// claim produced by workset next is held by the same author without the host
+// (the phase command's identity), while a bare author claim stays exact.
+func TestClaimOwnerFor(t *testing.T) {
+	if got := claimOwnerFor("tester@box", "tester"); got != "tester" {
+		t.Errorf("claimOwnerFor(tester@box, tester) = %q, want tester", got)
+	}
+	if got := claimOwnerFor("alice@box", "bob"); got != "alice@box" {
+		t.Errorf("another author must stay locked, got %q", got)
+	}
+	if got := claimOwnerFor("alice", "alice"); got != "alice" {
+		t.Errorf("bare claim = %q, want alice", got)
+	}
+}
+
+// TestWorksetCursorTTLPrunedOnMutation pins the lazy cursor expiry: a cursor
+// older than workset_cursor_ttl_days is dropped by the next mutation, while
+// recent cursors stay. Cursor pruning is never journaled.
+func TestWorksetCursorTTLPrunedOnMutation(t *testing.T) {
+	now := time.Now().UTC()
+	doc := model.Workset{
+		ID: "ws-1", Name: "p2", Project: "p", Version: 1,
+		Cursors: map[string]model.Cursor{
+			"old@box": {At: 1, UpdatedAt: now.Add(-10 * 24 * time.Hour)},
+			"new@box": {At: 2, UpdatedAt: now.Add(-time.Hour)},
+		},
+	}
+	c, fake := newFakeClientCfg(t, worksetTestConfig, worksetStandardResponder(doc, nil,
+		http.StatusOK, `{"result":"updated"}`))
+
+	res, err := c.SetCursor(context.Background(), "p2", CursorInput{Author: "reader", Host: "box", At: 5})
+	if err != nil {
+		t.Fatalf("SetCursor: %v", err)
+	}
+	if _, gone := res.Cursors["old@box"]; gone {
+		t.Error("the 10-day-old cursor was not pruned by a 7-day TTL")
+	}
+	if _, kept := res.Cursors["new@box"]; !kept {
+		t.Error("the recent cursor was pruned")
+	}
+	if _, set := res.Cursors["reader@box"]; !set {
+		t.Error("the new cursor was not stored")
+	}
+	if len(worksetJournalRequests(fake)) != 0 {
+		t.Error("cursor pruning wrote a journal row")
+	}
+}
+
+// TestWorksetNextEntry covers the queue primitive: priority then added_at,
+// attempts/lease on claim, a CAS conflict retried, and the loser of a race
+// seeing an empty queue instead of the same entry.
+func TestWorksetNextEntry(t *testing.T) {
+	now := time.Now().UTC()
+	priorityDoc := model.Workset{
+		ID: "ws-1", Name: "p2", Project: "p", Version: 1,
+		Entries: []model.Entry{
+			{FactID: "low", Phase: model.PhaseTodo, Priority: 1, AddedAt: now.Add(-3 * time.Hour)},
+			{FactID: "high", Phase: model.PhaseTodo, Priority: 9, AddedAt: now.Add(-time.Hour)},
+			{FactID: "mid", Phase: model.PhaseTodo, Priority: 1, AddedAt: now.Add(-2 * time.Hour)},
+		},
+	}
+
+	t.Run("priority then added_at", func(t *testing.T) {
+		var put recordedRequest
+		c, _ := newFakeClientCfg(t, worksetTestConfig, worksetStandardResponder(priorityDoc, &put,
+			http.StatusOK, `{"result":"updated"}`))
+		_, entry, err := c.NextEntry(context.Background(), "p2", "tester", "box", false)
+		if err != nil {
+			t.Fatalf("NextEntry: %v", err)
+		}
+		if entry.FactID != "high" {
+			t.Fatalf("claimed %q, want high (largest priority)", entry.FactID)
+		}
+		if entry.Phase != model.PhaseInProgress || entry.PhaseBy != "tester@box" {
+			t.Errorf("claim = %s by %q, want in_progress by tester@box", entry.Phase, entry.PhaseBy)
+		}
+		if entry.Attempts != 1 || entry.LeaseUntil == nil {
+			t.Errorf("attempts/lease not written: attempts=%d lease=%v", entry.Attempts, entry.LeaseUntil)
+		}
+		for _, want := range []string{`"phase":"in_progress"`, `"phase_by":"tester@box"`, `"attempts":1`, `"lease_until"`} {
+			if !strings.Contains(put.Body, want) {
+				t.Errorf("claim PUT body missing %s: %s", want, put.Body)
+			}
+		}
+	})
+
+	t.Run("a CAS conflict is retried", func(t *testing.T) {
+		puts := 0
+		doc := model.Workset{ID: "ws-1", Name: "p2", Project: "p", Version: 1,
+			Entries: []model.Entry{{FactID: "f1", Phase: model.PhaseTodo, AddedAt: now.Add(-time.Hour)}}}
+		c, _ := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+			if code, body, ok := worksetPrelude(r); ok {
+				return code, body
+			}
+			switch {
+			case r.Method == http.MethodPost && r.Path == "/"+worksetTestIndex+"/_search":
+				return worksetSearchResponse(model.Workset{ID: "ws-1"})
+			case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_doc/ws-1":
+				return worksetDocResponse(doc, 5, 2)
+			case r.Method == http.MethodPut && r.Path == "/"+worksetTestIndex+"/_doc/ws-1":
+				puts++
+				if puts == 1 {
+					return http.StatusConflict, casConflictBody
+				}
+				return http.StatusOK, `{"result":"updated"}`
+			}
+			return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+		})
+		_, entry, err := c.NextEntry(context.Background(), "p2", "tester", "box", false)
+		if err != nil {
+			t.Fatalf("NextEntry after a conflict: %v", err)
+		}
+		if entry.FactID != "f1" || puts != 2 {
+			t.Errorf("entry=%q puts=%d; want f1 after 2 attempts", entry.FactID, puts)
+		}
+	})
+
+	t.Run("the loser of a race sees an empty queue", func(t *testing.T) {
+		gets := 0
+		todo := model.Workset{ID: "ws-1", Name: "p2", Project: "p", Version: 1,
+			Entries: []model.Entry{{FactID: "f1", Phase: model.PhaseTodo, AddedAt: now}}}
+		won := model.Workset{ID: "ws-1", Name: "p2", Project: "p", Version: 2,
+			Entries: []model.Entry{{FactID: "f1", Phase: model.PhaseInProgress, PhaseBy: "other@box", PhaseAt: now, AddedAt: now}}}
+		puts := 0
+		c, _ := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+			if code, body, ok := worksetPrelude(r); ok {
+				return code, body
+			}
+			switch {
+			case r.Method == http.MethodPost && r.Path == "/"+worksetTestIndex+"/_search":
+				return worksetSearchResponse(model.Workset{ID: "ws-1"})
+			case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_doc/ws-1":
+				gets++
+				if gets == 1 {
+					return worksetDocResponse(todo, 5, 2)
+				}
+				return worksetDocResponse(won, 6, 2)
+			case r.Method == http.MethodPut && r.Path == "/"+worksetTestIndex+"/_doc/ws-1":
+				puts++
+				return http.StatusConflict, casConflictBody
+			}
+			return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+		})
+		_, _, err := c.NextEntry(context.Background(), "p2", "tester", "box", false)
+		if !errors.Is(err, ErrWorksetEmpty) {
+			t.Fatalf("err = %v, want ErrWorksetEmpty after losing the race", err)
+		}
+		if puts != 1 {
+			t.Errorf("PUT attempts = %d, want 1 (the losing write)", puts)
+		}
+	})
+
+	t.Run("an empty queue is not an error", func(t *testing.T) {
+		doc := model.Workset{ID: "ws-1", Name: "p2", Project: "p", Version: 1}
+		c, _ := newFakeClientCfg(t, worksetTestConfig, worksetStandardResponder(doc, nil,
+			http.StatusOK, `{"result":"updated"}`))
+		_, _, err := c.NextEntry(context.Background(), "p2", "tester", "box", false)
+		if !errors.Is(err, ErrWorksetEmpty) {
+			t.Fatalf("err = %v, want ErrWorksetEmpty", err)
+		}
+	})
+}
+
+// worksetGraphResponder serves a few workset documents by name/id for the
+// nesting tests (resolve searches name, then reads the doc by id).
+func worksetGraphResponder(docs map[string]model.Workset, capture *recordedRequest) func(recordedRequest) (int, string) {
+	return func(r recordedRequest) (int, string) {
+		if code, body, ok := worksetPrelude(r); ok {
+			return code, body
+		}
+		switch {
+		case r.Method == http.MethodPost && r.Path == "/"+worksetTestIndex+"/_search":
+			for _, ws := range docs {
+				if strings.Contains(r.Body, `"name":"`+ws.Name+`"`) {
+					return worksetSearchResponse(model.Workset{ID: ws.ID})
+				}
+			}
+			return worksetSearchResponse()
+		case r.Method == http.MethodGet && strings.HasPrefix(r.Path, "/"+worksetTestIndex+"/_doc/"):
+			id := strings.TrimPrefix(r.Path, "/"+worksetTestIndex+"/_doc/")
+			for _, ws := range docs {
+				if ws.ID == id {
+					return worksetDocResponse(ws, 5, 2)
+				}
+			}
+			return http.StatusNotFound, `{"status":404,"error":"not found"}`
+		case r.Method == http.MethodPut && strings.HasPrefix(r.Path, "/"+worksetTestIndex+"/_doc/"):
+			if capture != nil {
+				*capture = r
+			}
+			return http.StatusOK, `{"result":"updated"}`
+		}
+		return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+	}
+}
+
+// TestWorksetAddNestedReferences pins the v2 nesting rules: a reference to a
+// workset is stored by stable id, and a batch that would close a cycle is
+// refused before any write.
+func TestWorksetAddNestedReferences(t *testing.T) {
+	nested := model.Workset{ID: "ws-b", Name: "b", Project: "p", Version: 1,
+		Entries: []model.Entry{{Kind: model.KindWorkset, WorksetID: "ws-a", Phase: model.PhaseTodo}}}
+	emptyA := model.Workset{ID: "ws-a", Name: "a", Project: "p", Version: 1}
+	emptyC := model.Workset{ID: "ws-c", Name: "c", Project: "p", Version: 1}
+
+	t.Run("a cycle is refused", func(t *testing.T) {
+		var put recordedRequest
+		c, fake := newFakeClientCfg(t, worksetTestConfig, worksetGraphResponder(
+			map[string]model.Workset{"a": emptyA, "b": nested}, &put))
+		_, err := c.AddEntries(context.Background(), "a", WorksetAdd{WorksetNames: []string{"b"}})
+		if err == nil || !strings.Contains(err.Error(), "cycle") {
+			t.Fatalf("err = %v, want a cycle refusal", err)
+		}
+		if put.Path != "" {
+			t.Error("a cycle was refused AFTER writing the document")
+		}
+		if len(worksetJournalRequests(fake)) != 0 {
+			t.Error("a refused cycle wrote journal rows")
+		}
+	})
+
+	t.Run("a self reference is refused", func(t *testing.T) {
+		var put recordedRequest
+		c, _ := newFakeClientCfg(t, worksetTestConfig, worksetGraphResponder(
+			map[string]model.Workset{"a": emptyA}, &put))
+		_, err := c.AddEntries(context.Background(), "a", WorksetAdd{WorksetNames: []string{"a"}})
+		if err == nil || !strings.Contains(err.Error(), "cycle") {
+			t.Fatalf("err = %v, want a self-cycle refusal", err)
+		}
+		if put.Path != "" {
+			t.Error("a self cycle wrote the document")
+		}
+	})
+
+	t.Run("a legal nested reference stores the stable id", func(t *testing.T) {
+		var put recordedRequest
+		c, fake := newFakeClientCfg(t, worksetTestConfig, worksetGraphResponder(
+			map[string]model.Workset{"a": emptyA, "c": emptyC}, &put))
+		res, err := c.AddEntries(context.Background(), "a", WorksetAdd{WorksetNames: []string{"c"}})
+		if err != nil {
+			t.Fatalf("AddEntries: %v", err)
+		}
+		if len(res.Entries) != 1 {
+			t.Fatalf("entries = %d, want 1", len(res.Entries))
+		}
+		e := res.Entries[0]
+		if e.EffectiveKind() != model.KindWorkset || e.WorksetID != "ws-c" || e.FactID != "" {
+			t.Errorf("nested entry = %#v, want kind=workset id=ws-c and no fact id", e)
+		}
+		for _, want := range []string{`"kind":"workset"`, `"workset_id":"ws-c"`, `"phase":"todo"`} {
+			if !strings.Contains(put.Body, want) {
+				t.Errorf("nested add body missing %s: %s", want, put.Body)
+			}
+		}
+		if len(worksetJournalRequests(fake)) != 1 {
+			t.Errorf("journal rows = %d, want 1", len(worksetJournalRequests(fake)))
+		}
+	})
+}
+
+// TestWorksetFailedTransitions pins the hardening state end to end: failed is
+// reached from a held in_progress, never jumps to done, and reopens to todo.
+func TestWorksetFailedTransitions(t *testing.T) {
+	claimed := func() model.Workset {
+		now := time.Now().UTC()
+		return model.Workset{ID: "ws-1", Name: "p2", Project: "p", Version: 1,
+			Entries: []model.Entry{{FactID: "f1", Phase: model.PhaseInProgress, PhaseBy: "alice", PhaseAt: now, AddedAt: now}}}
+	}
+	failed := func() model.Workset {
+		ws := claimed()
+		ws.Entries[0].Phase = model.PhaseFailed
+		return ws
+	}
+	ok := `{"result":"updated"}`
+
+	t.Run("in_progress to failed is allowed", func(t *testing.T) {
+		c, fake := newFakeClientCfg(t, worksetTestConfig, worksetStandardResponder(claimed(), nil, http.StatusOK, ok))
+		res, err := c.SetPhases(context.Background(), "p2", WorksetPhaseChange{FactIDs: []string{"f1"}, To: model.PhaseFailed, By: "alice"})
+		if err != nil {
+			t.Fatalf("SetPhases to failed: %v", err)
+		}
+		if res.Entries[0].Phase != model.PhaseFailed {
+			t.Errorf("phase = %q, want failed", res.Entries[0].Phase)
+		}
+		journals := worksetJournalRequests(fake)
+		if len(journals) != 1 || !strings.Contains(journals[0].Body, `"to":"failed"`) {
+			t.Errorf("journal = %v, want one row to failed", journals)
+		}
+	})
+
+	t.Run("failed to done is refused", func(t *testing.T) {
+		c, fake := newFakeClientCfg(t, worksetTestConfig, worksetStandardResponder(failed(), nil, http.StatusOK, ok))
+		_, err := c.SetPhases(context.Background(), "p2", WorksetPhaseChange{FactIDs: []string{"f1"}, To: model.PhaseDone, By: "alice"})
+		if err == nil || !strings.Contains(err.Error(), "cannot move") {
+			t.Fatalf("err = %v, want a structural refusal", err)
+		}
+		if puts := fake.requestsFor(http.MethodPut, "/"+worksetTestIndex+"/_doc/ws-1"); len(puts) != 0 {
+			t.Errorf("a refused failed->done wrote the document (%d PUTs)", len(puts))
+		}
+	})
+
+	t.Run("failed reopens to todo", func(t *testing.T) {
+		c, _ := newFakeClientCfg(t, worksetTestConfig, worksetStandardResponder(failed(), nil, http.StatusOK, ok))
+		res, err := c.SetPhases(context.Background(), "p2", WorksetPhaseChange{FactIDs: []string{"f1"}, To: model.PhaseTodo, By: "alice"})
+		if err != nil {
+			t.Fatalf("SetPhases failed->todo: %v", err)
+		}
+		if res.Entries[0].Phase != model.PhaseTodo {
+			t.Errorf("phase = %q, want todo", res.Entries[0].Phase)
+		}
+	})
+
+	t.Run("a next claim (author@host) is held by its author", func(t *testing.T) {
+		ws := claimed()
+		ws.Entries[0].PhaseBy = "alice@box"
+		c, _ := newFakeClientCfg(t, worksetTestConfig, worksetStandardResponder(ws, nil, http.StatusOK, ok))
+		res, err := c.SetPhases(context.Background(), "p2", WorksetPhaseChange{FactIDs: []string{"f1"}, To: model.PhaseFailed, By: "alice"})
+		if err != nil {
+			t.Fatalf("SetPhases on a next claim: %v", err)
+		}
+		if res.Entries[0].Phase != model.PhaseFailed {
+			t.Errorf("phase = %q, want failed", res.Entries[0].Phase)
+		}
+	})
+}
+
+// TestWorksetCheckFindsIntegrityProblems walks a small broken graph and pins
+// every finding kind plus the owner of each broken reference.
+func TestWorksetCheckFindsIntegrityProblems(t *testing.T) {
+	root := model.Workset{ID: "ws-a", Name: "a", Project: "p", Version: 1, Entries: []model.Entry{
+		{FactID: "f1", Phase: model.PhaseTodo},
+		{FactID: "f2", Phase: model.PhaseTodo},
+		{FactID: "f2", Phase: model.PhaseTodo},
+		{Kind: model.KindWorkset, WorksetID: "ws-missing", Phase: model.PhaseTodo},
+		{Kind: model.KindWorkset, WorksetID: "ws-c", Phase: model.PhaseTodo},
+	}}
+	child := model.Workset{ID: "ws-c", Name: "c", Project: "p", Version: 1, Entries: []model.Entry{
+		{Kind: model.KindWorkset, WorksetID: "ws-a", Phase: model.PhaseTodo},
+	}}
+	c, _ := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+		if code, body, ok := worksetPrelude(r); ok {
+			return code, body
+		}
+		switch {
+		case r.Method == http.MethodPost && r.Path == "/"+worksetTestIndex+"/_search":
+			return worksetSearchResponse(model.Workset{ID: "ws-a"})
+		case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_doc/ws-a":
+			return worksetDocResponse(root, 1, 1)
+		case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_doc/ws-c":
+			return worksetDocResponse(child, 1, 1)
+		case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_doc/ws-missing":
+			return http.StatusNotFound, `{"status":404,"error":"not found"}`
+		case r.Method == http.MethodPost && r.Path == "/velruna/_search":
+			return http.StatusOK, `{"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_index":"velruna","_id":"f2","_source":{"fact_id":"f2","status":"verified"}}]}}`
+		}
+		return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+	})
+
+	rep, err := c.CheckWorkset(context.Background(), "a")
+	if err != nil {
+		t.Fatalf("CheckWorkset: %v", err)
+	}
+	if rep.Clean() {
+		t.Fatal("a broken graph was reported clean")
+	}
+	kinds := map[string]int{}
+	for _, f := range rep.Findings {
+		kinds[f.Kind]++
+		if f.Parent == "" {
+			t.Errorf("finding %+v has no parent", f)
+		}
+	}
+	for _, want := range []string{"cycle", "dangling_workset", "missing_fact", "duplicate"} {
+		if kinds[want] == 0 {
+			t.Errorf("finding %q missing: %+v", want, rep.Findings)
+		}
+	}
+	if rep.Worksets != 2 || rep.Entries != 6 {
+		t.Errorf("walked %d worksets/%d entries, want 2/6", rep.Worksets, rep.Entries)
 	}
 }

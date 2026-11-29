@@ -19,6 +19,7 @@ func TestCanTransition(t *testing.T) {
 		{PhaseTodo, PhaseTesting}:    true,
 		{PhaseTodo, PhaseDone}:       false,
 		{PhaseTodo, PhaseCancelled}:  true,
+		{PhaseTodo, PhaseFailed}:     false,
 		// in_progress
 		{PhaseInProgress, PhaseTodo}:       true,
 		{PhaseInProgress, PhaseInProgress}: true,
@@ -26,6 +27,7 @@ func TestCanTransition(t *testing.T) {
 		{PhaseInProgress, PhaseTesting}:    true,
 		{PhaseInProgress, PhaseDone}:       false,
 		{PhaseInProgress, PhaseCancelled}:  true,
+		{PhaseInProgress, PhaseFailed}:     true,
 		// blocked
 		{PhaseBlocked, PhaseTodo}:       true,
 		{PhaseBlocked, PhaseInProgress}: true,
@@ -33,6 +35,7 @@ func TestCanTransition(t *testing.T) {
 		{PhaseBlocked, PhaseTesting}:    true,
 		{PhaseBlocked, PhaseDone}:       false,
 		{PhaseBlocked, PhaseCancelled}:  true,
+		{PhaseBlocked, PhaseFailed}:     true,
 		// testing
 		{PhaseTesting, PhaseTodo}:       true,
 		{PhaseTesting, PhaseInProgress}: true,
@@ -40,6 +43,7 @@ func TestCanTransition(t *testing.T) {
 		{PhaseTesting, PhaseTesting}:    true,
 		{PhaseTesting, PhaseDone}:       true,
 		{PhaseTesting, PhaseCancelled}:  true,
+		{PhaseTesting, PhaseFailed}:     false,
 		// done
 		{PhaseDone, PhaseTodo}:       true,
 		{PhaseDone, PhaseInProgress}: true,
@@ -47,6 +51,7 @@ func TestCanTransition(t *testing.T) {
 		{PhaseDone, PhaseTesting}:    true,
 		{PhaseDone, PhaseDone}:       true,
 		{PhaseDone, PhaseCancelled}:  false,
+		{PhaseDone, PhaseFailed}:     false,
 		// cancelled
 		{PhaseCancelled, PhaseTodo}:       true,
 		{PhaseCancelled, PhaseInProgress}: true,
@@ -54,14 +59,24 @@ func TestCanTransition(t *testing.T) {
 		{PhaseCancelled, PhaseTesting}:    false,
 		{PhaseCancelled, PhaseDone}:       false,
 		{PhaseCancelled, PhaseCancelled}:  true,
+		{PhaseCancelled, PhaseFailed}:     false,
+		// failed: reached only from in_progress/blocked; reopens only through
+		// todo/in_progress (never straight into testing/done).
+		{PhaseFailed, PhaseTodo}:       true,
+		{PhaseFailed, PhaseInProgress}: true,
+		{PhaseFailed, PhaseBlocked}:    false,
+		{PhaseFailed, PhaseTesting}:    false,
+		{PhaseFailed, PhaseDone}:       false,
+		{PhaseFailed, PhaseCancelled}:  false,
+		{PhaseFailed, PhaseFailed}:     true,
 	}
-	if len(want) != 36 {
-		t.Fatalf("expected table has %d cells, want 36", len(want))
+	if len(want) != 49 {
+		t.Fatalf("expected table has %d cells, want 49", len(want))
 	}
 
 	phases := AllPhases()
-	if len(phases) != 6 {
-		t.Fatalf("AllPhases() = %d phases, want 6", len(phases))
+	if len(phases) != 7 {
+		t.Fatalf("AllPhases() = %d phases, want 7", len(phases))
 	}
 	for _, from := range phases {
 		for _, to := range phases {
@@ -91,7 +106,7 @@ func TestCanTransition(t *testing.T) {
 // shared slice would let one caller's edit corrupt every later listing.
 func TestPhaseHelpers(t *testing.T) {
 	phases := AllPhases()
-	wantOrder := []Phase{PhaseTodo, PhaseInProgress, PhaseBlocked, PhaseTesting, PhaseDone, PhaseCancelled}
+	wantOrder := []Phase{PhaseTodo, PhaseInProgress, PhaseBlocked, PhaseTesting, PhaseDone, PhaseCancelled, PhaseFailed}
 	if len(phases) != len(wantOrder) {
 		t.Fatalf("AllPhases() = %v, want %v", phases, wantOrder)
 	}
@@ -542,5 +557,78 @@ func TestClaimHeld(t *testing.T) {
 	}
 	if ClaimHeld(PhaseInProgress, "", "bob") {
 		t.Error("an unattributed claim must not count")
+	}
+}
+
+// TestFailedPhase pins the hardening state: failed is reached from in_progress
+// and blocked, reopens only through todo/in_progress, and never jumps to done.
+func TestFailedPhase(t *testing.T) {
+	for _, from := range []Phase{PhaseInProgress, PhaseBlocked} {
+		if !CanTransition(from, PhaseFailed) {
+			t.Errorf("%s -> failed must be allowed", from)
+		}
+	}
+	for _, from := range []Phase{PhaseTodo, PhaseTesting, PhaseDone, PhaseCancelled} {
+		if CanTransition(from, PhaseFailed) {
+			t.Errorf("%s -> failed must be refused", from)
+		}
+	}
+	if !CanTransition(PhaseFailed, PhaseTodo) || !CanTransition(PhaseFailed, PhaseInProgress) {
+		t.Error("failed must reopen through todo/in_progress")
+	}
+	for _, to := range []Phase{PhaseBlocked, PhaseTesting, PhaseDone, PhaseCancelled} {
+		if CanTransition(PhaseFailed, to) {
+			t.Errorf("failed -> %s must be refused", to)
+		}
+	}
+}
+
+// TestEntryKindAndRefID pins the pre-v2 default: an empty kind reads as fact,
+// and RefID switches to the workset id for a nested reference.
+func TestEntryKindAndRefID(t *testing.T) {
+	fact := Entry{FactID: "f1"}
+	if fact.EffectiveKind() != KindFact || fact.RefID() != "f1" {
+		t.Errorf("empty kind must read as fact/f1, got %s/%s", fact.EffectiveKind(), fact.RefID())
+	}
+	nested := Entry{Kind: KindWorkset, WorksetID: "ws-9", FactID: "ignored"}
+	if nested.EffectiveKind() != KindWorkset || nested.RefID() != "ws-9" {
+		t.Errorf("nested ref must resolve to ws-9, got %s/%s", nested.EffectiveKind(), nested.RefID())
+	}
+	if !ValidKind("") || !ValidKind(KindFact) || !ValidKind(KindWorkset) {
+		t.Error("the three documented kinds must validate")
+	}
+	if ValidKind("other") {
+		t.Error("an unknown kind must not validate")
+	}
+}
+
+// TestPruneCursors pins the lazy cursor TTL: strictly older cursors go, the
+// boundary and "no expiry" stay, and the removed list is sorted so two runs
+// render the same page.
+func TestPruneCursors(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	cursors := map[string]Cursor{
+		"b@box": {At: 2, UpdatedAt: now.Add(-8 * 24 * time.Hour)},
+		"a@box": {At: 1, UpdatedAt: now.Add(-9 * 24 * time.Hour)},
+		"c@box": {At: 3, UpdatedAt: now.Add(-7 * 24 * time.Hour)}, // exactly at the cutoff
+		"d@box": {At: 4, UpdatedAt: now.Add(-time.Hour)},
+	}
+	got := PruneCursors(cursors, now, 7*24*time.Hour)
+	if len(got) != 2 || got[0] != "a@box" || got[1] != "b@box" {
+		t.Fatalf("removed = %v, want [a@box b@box] sorted", got)
+	}
+	if len(cursors) != 2 {
+		t.Fatalf("remaining = %d, want 2", len(cursors))
+	}
+	if _, ok := cursors["c@box"]; !ok {
+		t.Error("a cursor exactly at the cutoff must be kept")
+	}
+
+	none := map[string]Cursor{"x@box": {At: 1, UpdatedAt: now.Add(-365 * 24 * time.Hour)}}
+	if got := PruneCursors(none, now, 0); got != nil || len(none) != 1 {
+		t.Errorf("ttl=0 (off) removed %v; want nothing", got)
+	}
+	if got := PruneCursors(nil, now, time.Hour); got != nil {
+		t.Errorf("nil cursors removed %v; want nil", got)
 	}
 }
