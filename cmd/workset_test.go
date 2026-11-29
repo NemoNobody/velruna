@@ -1,6 +1,9 @@
 package cmd
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -324,16 +327,22 @@ func TestWorksetPhaseAge(t *testing.T) {
 		{name: "days", at: now.Add(-72 * time.Hour), want: "3d"},
 	}
 	for _, tc := range cases {
-		if got := worksetPhaseAge(tc.at, now, 365*24*time.Hour); got != tc.want {
+		if got := worksetPhaseAge(tc.at, tc.at, now, 365*24*time.Hour); got != tc.want {
 			t.Errorf("%s: worksetPhaseAge = %q, want %q", tc.name, got, tc.want)
 		}
 	}
-	if got := worksetPhaseAge(now.Add(-2*time.Hour), now, time.Hour); got != "2h (stale)" {
+	stale := now.Add(-2 * time.Hour)
+	if got := worksetPhaseAge(stale, stale, now, time.Hour); got != "2h (stale)" {
 		t.Errorf("stale age = %q, want %q", got, "2h (stale)")
 	}
 	// A future timestamp (clock skew) is never stale and never negative.
-	if got := worksetPhaseAge(now.Add(time.Hour), now, time.Hour); got != "<1m" {
+	future := now.Add(time.Hour)
+	if got := worksetPhaseAge(future, future, now, time.Hour); got != "<1m" {
 		t.Errorf("future age = %q, want <1m", got)
+	}
+	// A live lease keeps an old phase from reading as stale.
+	if got := worksetPhaseAge(stale, now.Add(30*time.Minute), now, time.Hour); got != "2h" {
+		t.Errorf("leased age = %q, want 2h (no stale marker)", got)
 	}
 }
 
@@ -444,19 +453,138 @@ func TestNormalizeFactIDs(t *testing.T) {
 	}
 }
 
-// TestWorksetCheckExit pins the command's exit contract: findings exit 1, a
-// clean walk (and a nil report) exit 0.
-func TestWorksetCheckExit(t *testing.T) {
-	if got := worksetCheckExit(nil); got != 0 {
-		t.Errorf("nil report = %d, want 0", got)
+// TestWorksetStateScope pins the state-read window: a non-live show fetches
+// states for the entries it will actually render (after/before/limit), while
+// live-only must see every phase-surviving entry because the live filter runs
+// before the positional window.
+func TestWorksetStateScope(t *testing.T) {
+	entries := []model.Entry{
+		wsTestEntry("e1", model.PhaseTodo),
+		wsTestEntry("e2", model.PhaseInProgress),
+		wsTestEntry("e3", model.PhaseInProgress),
+		wsTestEntry("e4", model.PhaseInProgress),
+		wsTestEntry("e5", model.PhaseTodo),
 	}
-	if got := worksetCheckExit(&client.WorksetCheckReport{}); got != 0 {
-		t.Errorf("clean report = %d, want 0", got)
+
+	// Positions are 1-based over the phase-filtered view: e1..e5 with no phase
+	// filter. --after 2 --limit 2 renders e3,e4 and scopes the state read to them.
+	got := worksetStateScope(entries, nil, false, 2, 0, 2)
+	if want := []string{"e3", "e4"}; !equalIDs(got, want) {
+		t.Errorf("non-live scope = %v, want %v", entryIDs(got), want)
 	}
-	dirty := &client.WorksetCheckReport{Findings: []client.WorksetCheckFinding{{Kind: "cycle", Parent: "a"}}}
-	if got := worksetCheckExit(dirty); got != 1 {
-		t.Errorf("report with findings = %d, want 1", got)
+
+	// --before is exclusive too, and the phase filter applies first.
+	got = worksetStateScope(entries, []model.Phase{model.PhaseInProgress}, false, 0, 3, 0)
+	if want := []string{"e2", "e3"}; !equalIDs(got, want) {
+		t.Errorf("phased scope = %v, want %v", entryIDs(got), want)
 	}
+
+	// live-only ignores the positional window at scope time: the surviving
+	// positions cannot be known before the states are read.
+	got = worksetStateScope(entries, []model.Phase{model.PhaseInProgress}, true, 2, 0, 1)
+	if want := []string{"e2", "e3", "e4"}; !equalIDs(got, want) {
+		t.Errorf("live-only scope = %v, want %v", entryIDs(got), want)
+	}
+}
+
+func entryIDs(entries []model.Entry) []string {
+	ids := make([]string, len(entries))
+	for i, e := range entries {
+		ids[i] = e.FactID
+	}
+	return ids
+}
+
+func equalIDs(entries []model.Entry, want []string) bool {
+	got := entryIDs(entries)
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// TestWorksetCheckExitCodes pins the exit contract on the real process: a
+// report with findings exits 2, a check that could not run (unknown workset)
+// exits 1, and a clean walk exits 0. The split matters because a store outage
+// must never read as "dirty" or "clean".
+func TestWorksetCheckExitCodes(t *testing.T) {
+	const wsIndex = "velruna-worksets"
+	startFake := func(t *testing.T, modes ...string) string {
+		t.Helper()
+		mode := "dirty"
+		if len(modes) > 0 {
+			mode = modes[0]
+		}
+		doc := `{"id":"ws-1","name":"a","project":"p","version":1,"entries":[]}`
+		if mode == "dirty" {
+			doc = `{"id":"ws-1","name":"a","project":"p","version":1,"entries":[` +
+				`{"fact_id":"f1","phase":"todo"},{"fact_id":"f1","phase":"todo"}]}`
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodHead:
+				w.WriteHeader(http.StatusOK)
+			case r.URL.Path == "/_security/authinfo":
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"status":404}`)
+			case strings.HasPrefix(r.URL.Path, "/_ingest/pipeline/"):
+				if r.Method == http.MethodGet {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"status":404}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"acknowledged":true}`)
+			case r.URL.Path == "/"+wsIndex+"/_mapping":
+				_, _ = io.WriteString(w, `{"velruna-worksets":{"mappings":{"_meta":{"velruna_worksets_schema":2}}}}`)
+			case strings.HasSuffix(r.URL.Path, "/_mapping"):
+				_, _ = io.WriteString(w, `{}`)
+			case r.Method == http.MethodPost && r.URL.Path == "/"+wsIndex+"/_search":
+				if mode == "missing" {
+					_, _ = io.WriteString(w, `{"hits":{"total":{"value":0,"relation":"eq"},"hits":[]}}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_index":"`+wsIndex+`","_id":"ws-1","_source":{"id":"ws-1"}}]}}`)
+			case r.Method == http.MethodGet && r.URL.Path == "/"+wsIndex+"/_doc/ws-1":
+				_, _ = io.WriteString(w, `{"_index":"`+wsIndex+`","_id":"ws-1","_seq_no":1,"_primary_term":1,"found":true,"_source":`+doc+`}`)
+			case r.Method == http.MethodPost && r.URL.Path == "/velruna/_search":
+				_, _ = io.WriteString(w, `{"hits":{"total":{"value":0,"relation":"eq"},"hits":[]}}`)
+			default:
+				_, _ = io.WriteString(w, `{}`)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+
+	t.Run("findings exit 2", func(t *testing.T) {
+		out, code := runCLISubprocess(t, startFake(t), "workset", "check", "a")
+		if code != 2 {
+			t.Fatalf("check with findings exited %d, want 2; output: %s", code, out)
+		}
+		if !strings.Contains(out, "findings:") {
+			t.Errorf("output does not carry the report: %s", out)
+		}
+	})
+
+	t.Run("unknown workset exits 1", func(t *testing.T) {
+		out, code := runCLISubprocess(t, startFake(t, "missing"), "workset", "check", "a")
+		if code != 1 {
+			t.Fatalf("check on an unknown workset exited %d, want 1; output: %s", code, out)
+		}
+	})
+
+	t.Run("clean exits 0", func(t *testing.T) {
+		out, code := runCLISubprocess(t, startFake(t, "clean"), "workset", "check", "a")
+		if code != 0 {
+			t.Fatalf("clean check exited %d, want 0; output: %s", code, out)
+		}
+	})
 }
 
 func TestWorksetCheckText(t *testing.T) {

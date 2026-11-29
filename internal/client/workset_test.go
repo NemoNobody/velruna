@@ -47,6 +47,21 @@ func TestIsReadOnlyClusterBlock(t *testing.T) {
 	}
 }
 
+// TestReadOnlyBlockBody pins the status+body form of the same classification
+// used when the schema-marker PUT is refused (the typed helper sees an error,
+// this path has only the raw response).
+func TestReadOnlyBlockBody(t *testing.T) {
+	if !readOnlyBlockBody(`{"error":{"type":"cluster_block_exception","reason":"index is read-only"}}`) {
+		t.Error("a cluster_block_exception body must classify as a read-only block")
+	}
+	if !readOnlyBlockBody(`{"error":{"reason":"blocked by: [FORBIDDEN/12/index read-only / allow delete (api)]"}}`) {
+		t.Error("a read-only reason must classify as a read-only block")
+	}
+	if readOnlyBlockBody(`{"status":403,"error":{"type":"security_exception"}}`) {
+		t.Error("an authorization refusal must not classify as a read-only block")
+	}
+}
+
 // Workset tests run against the recordedRequest fake transport (cas_test.go /
 // contract_test.go): no live OpenSearch. They pin the HTTP contract — which
 // endpoints, which query params, which bodies — because that is where the CAS,
@@ -775,6 +790,210 @@ func TestWorksetSetCursorRetriesCAS(t *testing.T) {
 	})
 }
 
+// worksetRetryResponder serves the reads for one-workset mutations (resolve
+// search matches a document by name; an unknown name resolves to no hit) and
+// answers the first `conflicts` CAS writes with a 409.
+func worksetRetryResponder(docs map[string]model.Workset, conflicts int, puts *int) func(recordedRequest) (int, string) {
+	return func(r recordedRequest) (int, string) {
+		if code, body, ok := worksetPrelude(r); ok {
+			return code, body
+		}
+		switch {
+		case r.Method == http.MethodPost && r.Path == "/"+worksetTestIndex+"/_search":
+			for name, ws := range docs {
+				if strings.Contains(r.Body, `"name":"`+name+`"`) {
+					return worksetSearchResponse(model.Workset{ID: ws.ID})
+				}
+			}
+			return worksetSearchResponse()
+		case r.Method == http.MethodGet && strings.HasPrefix(r.Path, "/"+worksetTestIndex+"/_doc/"):
+			id := strings.TrimPrefix(r.Path, "/"+worksetTestIndex+"/_doc/")
+			for _, ws := range docs {
+				if ws.ID == id {
+					return worksetDocResponse(ws, 5, 2)
+				}
+			}
+			return http.StatusNotFound, `{"status":404,"error":"not found"}`
+		case r.Method == http.MethodPut && strings.HasPrefix(r.Path, "/"+worksetTestIndex+"/_doc/"):
+			*puts = *puts + 1
+			if *puts <= conflicts {
+				return http.StatusConflict, casConflictBody
+			}
+			return http.StatusOK, `{"result":"updated"}`
+		}
+		return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+	}
+}
+
+// TestWorksetMutationsRetryCAS pins the retry contract for add, remove and
+// rename: a conflict on the first write re-reads and re-applies, so a
+// concurrent writer does not turn an idempotent operation into an error.
+func TestWorksetMutationsRetryCAS(t *testing.T) {
+	t.Run("add", func(t *testing.T) {
+		doc := model.Workset{ID: "ws-1", Name: "p2", Project: "p", Version: 1}
+		puts := 0
+		c, fake := newFakeClientCfg(t, worksetTestConfig,
+			worksetRetryResponder(map[string]model.Workset{"p2": doc}, 1, &puts))
+		res, err := c.AddEntries(context.Background(), "p2", WorksetAdd{FactIDs: []string{"f1"}})
+		if err != nil {
+			t.Fatalf("AddEntries after a conflict: %v", err)
+		}
+		if puts != 2 {
+			t.Errorf("PUT attempts = %d, want 2 (one conflict, then success)", puts)
+		}
+		if len(res.Entries) != 1 || res.Entries[0].FactID != "f1" {
+			t.Errorf("entries = %#v, want the re-applied f1", res.Entries)
+		}
+		if len(worksetJournalRequests(fake)) != 1 {
+			t.Errorf("journal rows = %d, want 1 (only the accepted write)", len(worksetJournalRequests(fake)))
+		}
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		doc := model.Workset{ID: "ws-1", Name: "p2", Project: "p", Version: 1,
+			Entries: []model.Entry{{FactID: "f1", Phase: model.PhaseTodo}}}
+		puts := 0
+		c, fake := newFakeClientCfg(t, worksetTestConfig,
+			worksetRetryResponder(map[string]model.Workset{"p2": doc}, 1, &puts))
+		res, err := c.RemoveEntries(context.Background(), "p2", []string{"f1"}, "tester")
+		if err != nil {
+			t.Fatalf("RemoveEntries after a conflict: %v", err)
+		}
+		if puts != 2 {
+			t.Errorf("PUT attempts = %d, want 2", puts)
+		}
+		if len(res.Entries) != 0 {
+			t.Errorf("entries = %d, want 0 (f1 removed on the retry)", len(res.Entries))
+		}
+		if len(worksetJournalRequests(fake)) != 1 {
+			t.Errorf("journal rows = %d, want 1", len(worksetJournalRequests(fake)))
+		}
+	})
+
+	t.Run("rename", func(t *testing.T) {
+		doc := model.Workset{ID: "ws-1", Name: "old", Project: "p", Version: 1}
+		puts := 0
+		c, fake := newFakeClientCfg(t, worksetTestConfig,
+			worksetRetryResponder(map[string]model.Workset{"old": doc}, 1, &puts))
+		res, err := c.RenameWorkset(context.Background(), "old", "new", "tester")
+		if err != nil {
+			t.Fatalf("RenameWorkset after a conflict: %v", err)
+		}
+		if puts != 2 {
+			t.Errorf("PUT attempts = %d, want 2", puts)
+		}
+		if res.Name != "new" {
+			t.Errorf("name = %q, want new", res.Name)
+		}
+		if len(worksetJournalRequests(fake)) != 1 {
+			t.Errorf("journal rows = %d, want 1", len(worksetJournalRequests(fake)))
+		}
+	})
+}
+
+// TestWorksetAddFailedRequiresV2: seeding an entry as failed is a v2-only
+// write, so add must fail closed on a store that refused the v2 marker (the
+// `done` exception does not extend to failed).
+func TestWorksetAddFailedRequiresV2(t *testing.T) {
+	c, fake := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+		if r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_mapping" {
+			return http.StatusForbidden, `{"status":403,"error":{"type":"security_exception"}}`
+		}
+		return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+	})
+	_, err := c.AddEntries(context.Background(), "p2", WorksetAdd{FactIDs: []string{"f1"}, Phase: model.PhaseFailed})
+	if !errors.Is(err, ErrWorksetV2) {
+		t.Fatalf("err = %v, want ErrWorksetV2", err)
+	}
+	if puts := fake.requestsFor(http.MethodPut, "/"+worksetTestIndex+"/_doc/ws-1"); len(puts) != 0 {
+		t.Errorf("a fail-closed add wrote the document (%d PUTs)", len(puts))
+	}
+}
+
+// TestWorksetLeaseExtendsClaim pins the lease semantics: a live lease keeps the
+// claim from reading as stale, an expired lease falls back to phase_at, and
+// leaving the claim phases clears the deadline.
+func TestWorksetLeaseExtendsClaim(t *testing.T) {
+	now := time.Now().UTC()
+	liveLease := now.Add(30 * time.Minute)
+	expiredLease := now.Add(-3 * time.Hour) // earlier than phase_at: the phase clock rules
+	claimed := func(lease *time.Time) model.Workset {
+		return model.Workset{ID: "ws-1", Name: "p2", Project: "p", Version: 1,
+			Entries: []model.Entry{{
+				FactID: "f1", Phase: model.PhaseInProgress, PhaseBy: "alice",
+				PhaseAt: now.Add(-2 * time.Hour), LeaseUntil: lease, AddedAt: now.Add(-3 * time.Hour), AddedBy: "alice",
+			}}}
+	}
+	ok := `{"result":"updated"}`
+
+	t.Run("a live lease keeps the claim locked", func(t *testing.T) {
+		doc := claimed(&liveLease)
+		c, fake := newFakeClientCfg(t, worksetTestConfig, worksetStandardResponder(doc, nil, http.StatusOK, ok))
+		_, err := c.SetPhases(context.Background(), "p2", WorksetPhaseChange{
+			FactIDs: []string{"f1"}, To: model.PhaseTesting, By: "bob",
+		})
+		if !errors.Is(err, ErrWorksetLocked) {
+			t.Fatalf("err = %v, want ErrWorksetLocked (the lease renews the claim)", err)
+		}
+		if !strings.Contains(err.Error(), "lease_until=") {
+			t.Errorf("lock error does not name the lease: %v", err)
+		}
+		if puts := fake.requestsFor(http.MethodPut, "/"+worksetTestIndex+"/_doc/ws-1"); len(puts) != 0 {
+			t.Errorf("a refused leased claim wrote the document (%d PUTs)", len(puts))
+		}
+	})
+
+	t.Run("an expired lease before the phase clock falls back to phase_at", func(t *testing.T) {
+		doc := claimed(&expiredLease)
+		c, _ := newFakeClientCfg(t, worksetTestConfig, worksetStandardResponder(doc, nil, http.StatusOK, ok))
+		if _, err := c.SetPhases(context.Background(), "p2", WorksetPhaseChange{
+			FactIDs: []string{"f1"}, To: model.PhaseTesting, By: "bob",
+		}); err != nil {
+			t.Fatalf("a claim stale past the window must be takeover-able: %v", err)
+		}
+	})
+
+	t.Run("leaving the claim clears the lease", func(t *testing.T) {
+		doc := claimed(&liveLease)
+		var put recordedRequest
+		c, _ := newFakeClientCfg(t, worksetTestConfig, worksetStandardResponder(doc, &put, http.StatusOK, ok))
+		res, err := c.SetPhases(context.Background(), "p2", WorksetPhaseChange{
+			FactIDs: []string{"f1"}, To: model.PhaseTodo, By: "bob",
+		})
+		if err != nil {
+			t.Fatalf("SetPhases to todo: %v", err)
+		}
+		if res.Entries[0].LeaseUntil != nil {
+			t.Errorf("lease_until = %v, want nil after leaving in_progress", res.Entries[0].LeaseUntil)
+		}
+		if strings.Contains(put.Body, "lease_until") {
+			t.Errorf("the todo entry still carries a lease in the write: %s", put.Body)
+		}
+	})
+}
+
+// TestWorksetNoteOnlyJournalHasNoTransition: an attribute update (note or
+// priority on an unchanged phase) must not journal from==to, which would read
+// as a real phase movement in the audit.
+func TestWorksetNoteOnlyJournalHasNoTransition(t *testing.T) {
+	doc := model.Workset{ID: "ws-1", Name: "p2", Project: "p", Version: 1,
+		Entries: []model.Entry{{FactID: "f1", Phase: model.PhaseTodo}}}
+	c, fake := newFakeClientCfg(t, worksetTestConfig,
+		worksetStandardResponder(doc, nil, http.StatusOK, `{"result":"updated"}`))
+	if _, err := c.SetPhases(context.Background(), "p2", WorksetPhaseChange{
+		FactIDs: []string{"f1"}, To: model.PhaseTodo, Note: "still queued", By: "tester",
+	}); err != nil {
+		t.Fatalf("SetPhases note-only: %v", err)
+	}
+	journals := worksetJournalRequests(fake)
+	if len(journals) != 1 || !strings.Contains(journals[0].Body, `"op":"note"`) {
+		t.Fatalf("journal = %v, want one op=note row", journals)
+	}
+	if strings.Contains(journals[0].Body, `"from"`) || strings.Contains(journals[0].Body, `"to"`) {
+		t.Errorf("a note-only row carries a transition: %s", journals[0].Body)
+	}
+}
+
 // TestWorksetSchemaVersion pins the schema-marker policy: a newer marker is
 // refused before any write; an older/absent marker is reconciled with a PUT
 // whose body carries ONLY _meta; a refused reconcile leaves v1 working but
@@ -900,6 +1119,28 @@ func TestWorksetSchemaVersion(t *testing.T) {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("fail-closed error missing %q: %v", want, err)
 			}
+		}
+	})
+
+	t.Run("a read-only cluster block is not a missing grant", func(t *testing.T) {
+		c, _ := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+			switch {
+			case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_mapping":
+				return http.StatusOK, `{"velruna-worksets":{"mappings":{"_meta":{"velruna_worksets_schema":1}}}}`
+			case r.Method == http.MethodPut && r.Path == "/"+worksetTestIndex+"/_mapping":
+				return http.StatusForbidden, `{"status":403,"error":{"type":"cluster_block_exception","reason":"index [velruna-worksets] blocked by: [FORBIDDEN/12/index read-only / allow delete (api)]"}}`
+			}
+			return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+		})
+		err := c.RequireWorksetV2(context.Background())
+		if !errors.Is(err, ErrWorksetV2) {
+			t.Fatalf("RequireWorksetV2 = %v, want ErrWorksetV2", err)
+		}
+		if !strings.Contains(err.Error(), "read-only") {
+			t.Errorf("the refusal does not name the read-only block: %v", err)
+		}
+		if strings.Contains(err.Error(), "grant mapping write") {
+			t.Errorf("a cluster block was reported as a missing grant: %v", err)
 		}
 	})
 }
@@ -1437,6 +1678,8 @@ func TestWorksetCheckFindsIntegrityProblems(t *testing.T) {
 		{FactID: "f2", Phase: model.PhaseTodo},
 		{Kind: model.KindWorkset, WorksetID: "ws-missing", Phase: model.PhaseTodo},
 		{Kind: model.KindWorkset, WorksetID: "ws-c", Phase: model.PhaseTodo},
+		// No kind and no reference id: a v2 row rewritten by an older binary.
+		{Phase: model.PhaseTodo},
 	}}
 	child := model.Workset{ID: "ws-c", Name: "c", Project: "p", Version: 1, Entries: []model.Entry{
 		{Kind: model.KindWorkset, WorksetID: "ws-a", Phase: model.PhaseTodo},
@@ -1474,12 +1717,12 @@ func TestWorksetCheckFindsIntegrityProblems(t *testing.T) {
 			t.Errorf("finding %+v has no parent", f)
 		}
 	}
-	for _, want := range []string{"cycle", "dangling_workset", "missing_fact", "duplicate"} {
+	for _, want := range []string{"cycle", "dangling_workset", "missing_fact", "duplicate", "empty_reference"} {
 		if kinds[want] == 0 {
 			t.Errorf("finding %q missing: %+v", want, rep.Findings)
 		}
 	}
-	if rep.Worksets != 2 || rep.Entries != 6 {
-		t.Errorf("walked %d worksets/%d entries, want 2/6", rep.Worksets, rep.Entries)
+	if rep.Worksets != 2 || rep.Entries != 7 {
+		t.Errorf("walked %d worksets/%d entries, want 2/7", rep.Worksets, rep.Entries)
 	}
 }

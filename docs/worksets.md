@@ -47,17 +47,19 @@ work state:
 | `added_at` / `added_by` | when and by whom the entry was added |
 | `priority` | v2 queue priority: larger is claimed first by `workset next`; `added_at` breaks ties |
 | `attempts` | v2 claim counter, bumped by `workset next` |
-| `lease_until` | v2 claim deadline written by `workset next` |
+| `lease_until` | v2 claim deadline written by `workset next`; a live lease extends the ownership window (the lock is measured from `max(phase_at, lease_until)`), and leaving `in_progress`/`blocked` clears it |
 
 ### Nested worksets
 
 `add --workset <name>` stores a reference to another workset by its **stable
 id**. `workset check` walks the graph and reports a cycle, a dangling
-workset, a missing fact or a duplicate reference; `add` refuses a reference
-that would close a cycle before writing anything. `show --expand` prints the
-child summaries (name, project, phase counters), `--depth` bounds the walk
-(default 1, cap 5) and a visited set stops a cycle from looping. A cycle can
-only come from an older or hand-edited document — `add` never writes one.
+workset, a missing fact, a duplicate reference or an `empty_reference` (a row
+with no reference id — the signature of a v2 entry rewritten by an older
+binary); `add` refuses a reference that would close a cycle before writing
+anything. `show --expand` prints the child summaries (name, project, phase
+counters), `--depth` bounds the walk (default 1, cap 5) and a visited set stops
+a cycle from looping. A cycle can only come from an older or hand-edited
+document — `add` never writes one.
 
 ### fact_state
 
@@ -129,7 +131,11 @@ to `todo` (handing it back to the queue) or take it explicitly with
 `--takeover`.
 
 The lock is not a reservation: it **expires after `workset_takeover_seconds`**
-(default 3600) without a phase change. A takeover after expiry is journaled
+(default 3600) without a phase change. A `workset next` claim also carries a
+`lease_until` deadline; while the lease runs the claim is fresh, so the window
+is measured from `max(phase_at, lease_until)` — a lease **extends** the claim.
+Leaving `in_progress`/`blocked` clears the lease (a `todo` row must not carry a
+future deadline). A takeover after expiry is journaled
 with `takeover: stale` — the holder went silent, and that is the expected, not
 an error. A move that needed the explicit flag is journaled with
 `takeover: explicit` (see Audit).
@@ -188,7 +194,9 @@ broke another author's claim also carries a `takeover` field:
 - `takeover: stale` (op stays `phase`) — the claim had gone quiet longer than
   `workset_takeover_seconds`, so no flag was needed.
 - `op: note` — only the entry note changed (the phase stayed the same); the
-  reason is recorded instead of being dropped silently.
+  reason is recorded instead of being dropped silently. A note-only or
+  priority-only row carries **no `from`/`to`**: it is an attribute update, not a
+  transition, and writing `from == to` would read as a move in the audit.
 
 Every other row has no `takeover` field. `workset show --journal N` flags an
 entry **`self_verified`** when the same author moved it through
@@ -221,6 +229,10 @@ velruna workset cursor <name> [--at N | --clear] [--author A] [--host H]
 composition change is one document write, not N. `delete` refuses without
 `--yes`; `cursor` without `--at`/`--clear` only prints the current position.
 
+`--takeover-after` overrides the staleness window for one call (whole seconds).
+Omit it to use `workset_takeover_seconds`; an explicit `0` is a real zero
+window (any timestamp in the past is stale), not "use the config".
+
 `next` is the queue primitive: it claims the highest `priority`, then the
 oldest `added_at`, moves it to `in_progress` owned by `author@host`, and bumps
 `attempts`/`lease_until`. Two concurrent calls never win the same entry; the
@@ -228,16 +240,20 @@ loser gets the next one or `queue empty` (exit 0). `--takeover` extends the
 candidates to `in_progress`/`blocked` rows when no `todo` row remains.
 
 `check` is read-only: it walks nested references and reports cycles, dangling
-worksets, missing facts and duplicates, with the chain and the parent that owns
-the broken link. It exits **1** when anything is found and **0** on a clean
-workset.
+worksets, missing facts, duplicates and `empty_reference` rows, with the chain
+and the parent that owns the broken link. Exit codes: **2** when anything is
+found, **1** when the check could not run (unknown workset or store failure),
+**0** on a clean workset. A script can therefore tell "problems found" from
+"could not check", and neither reads as clean.
 
 A new entry starts at `todo`. **`add --phase` accepts every phase**
-(`todo | in_progress | blocked | testing | done | cancelled`): it is the
-entry's initial state, so the transition matrix does not apply to it. The
+(`todo | in_progress | blocked | testing | done | cancelled | failed`): it is
+the entry's initial state, so the transition matrix does not apply to it. The
 `done` case is a documented exception to the testing-only entry rule: it is
 for reference-only links — facts that belong on the list for orientation but
 need no work here, so they never pass through `testing` on this workset.
+`failed` (like `--workset`, `--priority` and `next`) is a **v2 field**: on a
+store that refused the v2 schema marker `add --phase failed` fails closed.
 
 ```bash
 velruna workset create checkout-flow --project store
@@ -283,15 +299,24 @@ Two indices, same shape as the facts journal: `velruna-worksets` holds the
 workset documents, `velruna-worksets-history-<period>` holds the audit journal
 (one index per period, e.g. `...-history-2026-11`).
 
-The documents are **schema v2** and additive over v1: an older document reads
-without a migration (`kind` empty means fact, `entries`/`cursors` stay stored-only
-objects). The index `_meta` marker is reconciled only with a `PUT /<index>/_mapping`
+The documents are **schema v2** and additive for **reading**: an older document
+reads without a migration (`kind` empty means fact, `entries`/`cursors` stay
+stored-only objects). The index `_meta` marker is reconciled only with a `PUT /<index>/_mapping`
 whose body carries **only `_meta`** — no fields are added on a read path. If that
-write is refused (403/401), v2-only commands (`add --workset`, `next`, `priority`,
-`failed`) **fail closed** with an actionable error (grant mapping write / check the
-role), while v1 commands keep working; every document also carries `schema_v: 2`,
-so the marker survives a lost `_meta`. A marker *newer* than this binary is
-refused for every command.
+write is refused (403/401), v2-only commands (`add --workset`, `add --phase failed`,
+`next`, `priority`, `failed`) **fail closed** with an actionable error — grant
+mapping write / check the role, or, when the cluster is deliberately read-only,
+clear the block or use a writable store — while v1 commands keep working; every
+document also carries `schema_v: 2`, so the marker survives a lost `_meta`. A
+marker *newer* than this binary is refused for every command.
+
+**The schema is additive only in the read direction.** An older binary that
+WRITES a v2 document decodes it into its pre-v2 struct and writes it back,
+**dropping** `kind`, `workset_id`, `priority`, `attempts` and `lease_until`: a
+nested reference becomes a row with no id at all, and `workset check` reports
+it as `empty_reference`. Upgrade the binary before writing a shared workset
+queue; `schema_v` lets a reader see that a document was last written by v2 even
+when the index `_meta` marker is lost.
 
 Every write to a workset document is a **compare-and-swap conditioned on
 `_seq_no` and `_primary_term`** (the pair read with the document; `version` is

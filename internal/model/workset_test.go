@@ -602,6 +602,25 @@ func TestEntryKindAndRefID(t *testing.T) {
 	}
 }
 
+// TestEntryLockAt pins the lease-aware claim clock: a live lease moves the
+// clock past phase_at (a claim renewed by workset next is not stale), while an
+// expired or absent lease leaves phase_at as the only clock.
+func TestEntryLockAt(t *testing.T) {
+	phaseAt := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	later := phaseAt.Add(30 * time.Minute)
+	earlier := phaseAt.Add(-30 * time.Minute)
+
+	if got := (Entry{PhaseAt: phaseAt}).LockAt(); !got.Equal(phaseAt) {
+		t.Errorf("no lease: LockAt = %s, want phase_at %s", got, phaseAt)
+	}
+	if got := (Entry{PhaseAt: phaseAt, LeaseUntil: &later}).LockAt(); !got.Equal(later) {
+		t.Errorf("live lease: LockAt = %s, want lease_until %s", got, later)
+	}
+	if got := (Entry{PhaseAt: phaseAt, LeaseUntil: &earlier}).LockAt(); !got.Equal(phaseAt) {
+		t.Errorf("expired lease: LockAt = %s, want phase_at %s", got, phaseAt)
+	}
+}
+
 // TestPruneCursors pins the lazy cursor TTL: strictly older cursors go, the
 // boundary and "no expiry" stay, and the removed list is sorted so two runs
 // render the same page.

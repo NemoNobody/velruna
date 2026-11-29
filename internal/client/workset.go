@@ -200,6 +200,10 @@ func (c *Client) ListWorksets(ctx context.Context, project string) ([]*model.Wor
 // workset id, and a reference that would close a cycle is refused before any
 // write. A mixed batch (facts and worksets) is one CAS write, like a batch of
 // facts.
+//
+// A CAS conflict re-reads and recomputes the batch (three retries, like
+// SetPhases): adding is idempotent, so a concurrent writer must not turn a
+// legal batch into an error.
 func (c *Client) AddEntries(ctx context.Context, name string, in WorksetAdd) (*model.Workset, error) {
 	phase := in.Phase
 	if phase == "" {
@@ -208,178 +212,199 @@ func (c *Client) AddEntries(ctx context.Context, name string, in WorksetAdd) (*m
 	if !model.ValidPhase(phase) {
 		return nil, contractErrorf("add entries: unknown phase %q", phase)
 	}
-	// Nesting and priority are v2 fields: on a store that refused the v2
-	// marker they must fail closed instead of writing a document v1 cannot use.
-	if len(in.WorksetNames) > 0 || in.Priority != nil {
+	// Nesting, priority and failed are v2 fields: on a store that refused the
+	// v2 marker they must fail closed instead of writing a document v1 cannot
+	// use. failed is v1-unknown too even though it is seeded as an initial phase.
+	if len(in.WorksetNames) > 0 || in.Priority != nil || phase == model.PhaseFailed {
 		if err := c.RequireWorksetV2(ctx); err != nil {
 			return nil, err
 		}
 	}
-	ws, seqNo, primaryTerm, err := c.resolveWorkset(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	by := c.resolveAuthor(ctx).Author
-	now := time.Now().UTC()
+	const retries = 3
+	var lastErr error
+	for attempt := 0; attempt <= retries; attempt++ {
+		ws, seqNo, primaryTerm, err := c.resolveWorkset(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		by := c.resolveAuthor(ctx).Author
+		now := time.Now().UTC()
 
-	// Resolve nested worksets to ids and reject a cycle before touching the
-	// document: a cycle would make show --expand and check unreadable forever.
-	type childRef struct{ id, name string }
-	children := make([]childRef, 0, len(in.WorksetNames))
-	seenChild := make(map[string]struct{}, len(in.WorksetNames))
-	for _, raw := range in.WorksetNames {
-		if strings.TrimSpace(raw) == "" {
-			continue
+		// Resolve nested worksets to ids and reject a cycle before touching the
+		// document: a cycle would make show --expand and check unreadable forever.
+		type childRef struct{ id, name string }
+		children := make([]childRef, 0, len(in.WorksetNames))
+		seenChild := make(map[string]struct{}, len(in.WorksetNames))
+		for _, raw := range in.WorksetNames {
+			if strings.TrimSpace(raw) == "" {
+				continue
+			}
+			child, _, _, rerr := c.resolveWorkset(ctx, raw)
+			if rerr != nil {
+				return nil, fmt.Errorf("add entries: workset %q: %w", raw, rerr)
+			}
+			if _, dup := seenChild[child.ID]; dup {
+				continue
+			}
+			seenChild[child.ID] = struct{}{}
+			chain, cyclic, cerr := c.reachesWorkset(ctx, child.ID, ws.ID)
+			if cerr != nil {
+				return nil, fmt.Errorf("add entries: cycle check for %q: %w", child.Name, cerr)
+			}
+			if cyclic {
+				closed := append(chain, ws.Name)
+				return nil, contractErrorf("add entries: workset %q -> %q would create a cycle (%s): break it by removing one of those references first",
+					ws.Name, child.Name, strings.Join(closed, " -> "))
+			}
+			children = append(children, childRef{id: child.ID, name: child.Name})
 		}
-		child, _, _, rerr := c.resolveWorkset(ctx, raw)
-		if rerr != nil {
-			return nil, fmt.Errorf("add entries: workset %q: %w", raw, rerr)
-		}
-		if _, dup := seenChild[child.ID]; dup {
-			continue
-		}
-		seenChild[child.ID] = struct{}{}
-		chain, cyclic, cerr := c.reachesWorkset(ctx, child.ID, ws.ID)
-		if cerr != nil {
-			return nil, fmt.Errorf("add entries: cycle check for %q: %w", child.Name, cerr)
-		}
-		if cyclic {
-			closed := append(chain, ws.Name)
-			return nil, contractErrorf("add entries: workset %q -> %q would create a cycle (%s): break it by removing one of those references first",
-				ws.Name, child.Name, strings.Join(closed, " -> "))
-		}
-		children = append(children, childRef{id: child.ID, name: child.Name})
-	}
 
-	present := make(map[string]struct{}, len(ws.Entries))
-	for _, e := range ws.Entries {
-		present[entryRefKey(e)] = struct{}{}
-	}
-	var added []model.Entry
-	var journal []model.WorksetJournalEntry
-	seen := make(map[string]struct{}, len(in.FactIDs)+len(children))
-	queue := func(e model.Entry, refID string) {
-		key := entryRefKey(e)
-		if _, dup := seen[key]; dup {
-			return
+		present := make(map[string]struct{}, len(ws.Entries))
+		for _, e := range ws.Entries {
+			present[entryRefKey(e)] = struct{}{}
 		}
-		seen[key] = struct{}{}
-		if _, exists := present[key]; exists {
-			return
+		var added []model.Entry
+		var journal []model.WorksetJournalEntry
+		seen := make(map[string]struct{}, len(in.FactIDs)+len(children))
+		queue := func(e model.Entry, refID string) {
+			key := entryRefKey(e)
+			if _, dup := seen[key]; dup {
+				return
+			}
+			seen[key] = struct{}{}
+			if _, exists := present[key]; exists {
+				return
+			}
+			if in.Priority != nil {
+				e.Priority = *in.Priority
+			}
+			added = append(added, e)
+			journal = append(journal, model.WorksetJournalEntry{
+				WorksetID: ws.ID,
+				Workset:   ws.Name,
+				Op:        "add",
+				FactID:    refID,
+				To:        phase,
+				Note:      in.Note,
+				By:        by,
+				At:        now,
+			})
 		}
-		if in.Priority != nil {
-			e.Priority = *in.Priority
+		for _, id := range in.FactIDs {
+			if id == "" {
+				continue
+			}
+			queue(model.Entry{
+				FactID:  id,
+				Note:    in.Note,
+				Phase:   phase,
+				PhaseBy: by,
+				PhaseAt: now,
+				AddedAt: now,
+				AddedBy: by,
+			}, id)
 		}
-		added = append(added, e)
-		journal = append(journal, model.WorksetJournalEntry{
-			WorksetID: ws.ID,
-			Workset:   ws.Name,
-			Op:        "add",
-			FactID:    refID,
-			To:        phase,
-			Note:      in.Note,
-			By:        by,
-			At:        now,
-		})
-	}
-	for _, id := range in.FactIDs {
-		if id == "" {
+		for _, ch := range children {
+			queue(model.Entry{
+				Kind:      model.KindWorkset,
+				WorksetID: ch.id,
+				Note:      in.Note,
+				Phase:     phase,
+				PhaseBy:   by,
+				PhaseAt:   now,
+				AddedAt:   now,
+				AddedBy:   by,
+			}, ch.id)
+		}
+		if len(added) == 0 {
+			// Every reference was already there: no document write, no journal rows.
+			return ws, nil
+		}
+		ws.Entries = append(ws.Entries, added...)
+		ws.UpdatedAt = now
+		ws.UpdatedBy = by
+		ws.Version++
+		model.PruneCursors(ws.Cursors, now, c.worksetCursorTTL())
+		model.EvictCursors(ws.Cursors, model.MaxCursors)
+		if err := c.putWorksetCAS(ctx, ws, seqNo, primaryTerm, "add entries"); err != nil {
+			if !errors.Is(err, ErrWorksetConflict) {
+				return nil, err
+			}
+			lastErr = err
 			continue
 		}
-		queue(model.Entry{
-			FactID:  id,
-			Note:    in.Note,
-			Phase:   phase,
-			PhaseBy: by,
-			PhaseAt: now,
-			AddedAt: now,
-			AddedBy: by,
-		}, id)
-	}
-	for _, ch := range children {
-		queue(model.Entry{
-			Kind:      model.KindWorkset,
-			WorksetID: ch.id,
-			Note:      in.Note,
-			Phase:     phase,
-			PhaseBy:   by,
-			PhaseAt:   now,
-			AddedAt:   now,
-			AddedBy:   by,
-		}, ch.id)
-	}
-	if len(added) == 0 {
-		// Every reference was already there: no document write, no journal rows.
+		if jerr := c.appendWorksetJournals(ctx, journal); jerr != nil {
+			return ws, fmt.Errorf("add entries: workset %q was updated, the journal entry lagged: %w", ws.Name, jerr)
+		}
 		return ws, nil
 	}
-	ws.Entries = append(ws.Entries, added...)
-	ws.UpdatedAt = now
-	ws.UpdatedBy = by
-	ws.Version++
-	model.PruneCursors(ws.Cursors, now, c.worksetCursorTTL())
-	model.EvictCursors(ws.Cursors, model.MaxCursors)
-	if err := c.putWorksetCAS(ctx, ws, seqNo, primaryTerm, "add entries"); err != nil {
-		return nil, err
-	}
-	if jerr := c.appendWorksetJournals(ctx, journal); jerr != nil {
-		return ws, fmt.Errorf("add entries: workset %q was updated, the journal entry lagged: %w", ws.Name, jerr)
-	}
-	return ws, nil
+	return nil, lastErr
 }
 
 // RemoveEntries drops facts from a workset. Absent fact ids are skipped, so a
-// retry is a no-op; each removed fact leaves an op=remove journal row.
+// retry is a no-op; each removed fact leaves an op=remove journal row. A CAS
+// conflict re-reads and recomputes the removed set (three retries, like
+// SetPhases), because dropping an already-absent id is harmless.
 func (c *Client) RemoveEntries(ctx context.Context, name string, factIDs []string, by string) (*model.Workset, error) {
-	ws, seqNo, primaryTerm, err := c.resolveWorkset(ctx, name)
-	if err != nil {
-		return nil, err
-	}
 	drop := make(map[string]struct{}, len(factIDs))
 	for _, id := range factIDs {
 		drop[id] = struct{}{}
 	}
-	now := time.Now().UTC()
-	kept := make([]model.Entry, 0, len(ws.Entries))
-	var removed []model.Entry
-	for _, e := range ws.Entries {
-		// A nested reference is addressed by its workset id; a plain one by its
-		// fact id. RefID is exactly that identity, so one flag removes both.
-		if _, ok := drop[e.RefID()]; ok {
-			removed = append(removed, e)
+	const retries = 3
+	var lastErr error
+	for attempt := 0; attempt <= retries; attempt++ {
+		ws, seqNo, primaryTerm, err := c.resolveWorkset(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		now := time.Now().UTC()
+		kept := make([]model.Entry, 0, len(ws.Entries))
+		var removed []model.Entry
+		for _, e := range ws.Entries {
+			// A nested reference is addressed by its workset id; a plain one by its
+			// fact id. RefID is exactly that identity, so one flag removes both.
+			if _, ok := drop[e.RefID()]; ok {
+				removed = append(removed, e)
+				continue
+			}
+			kept = append(kept, e)
+		}
+		if len(removed) == 0 {
+			return ws, nil
+		}
+		ws.Entries = kept
+		ws.UpdatedAt = now
+		if by != "" {
+			ws.UpdatedBy = by
+		}
+		ws.Version++
+		model.PruneCursors(ws.Cursors, now, c.worksetCursorTTL())
+		model.EvictCursors(ws.Cursors, model.MaxCursors)
+		if err := c.putWorksetCAS(ctx, ws, seqNo, primaryTerm, "remove entries"); err != nil {
+			if !errors.Is(err, ErrWorksetConflict) {
+				return nil, err
+			}
+			lastErr = err
 			continue
 		}
-		kept = append(kept, e)
-	}
-	if len(removed) == 0 {
+		journal := make([]model.WorksetJournalEntry, 0, len(removed))
+		for _, e := range removed {
+			journal = append(journal, model.WorksetJournalEntry{
+				WorksetID: ws.ID,
+				Workset:   ws.Name,
+				Op:        "remove",
+				FactID:    e.RefID(),
+				From:      e.Phase,
+				By:        by,
+				At:        now,
+			})
+		}
+		if jerr := c.appendWorksetJournals(ctx, journal); jerr != nil {
+			return ws, fmt.Errorf("remove entries: workset %q was updated, the journal entry lagged: %w", ws.Name, jerr)
+		}
 		return ws, nil
 	}
-	ws.Entries = kept
-	ws.UpdatedAt = now
-	if by != "" {
-		ws.UpdatedBy = by
-	}
-	ws.Version++
-	model.PruneCursors(ws.Cursors, now, c.worksetCursorTTL())
-	model.EvictCursors(ws.Cursors, model.MaxCursors)
-	if err := c.putWorksetCAS(ctx, ws, seqNo, primaryTerm, "remove entries"); err != nil {
-		return nil, err
-	}
-	journal := make([]model.WorksetJournalEntry, 0, len(removed))
-	for _, e := range removed {
-		journal = append(journal, model.WorksetJournalEntry{
-			WorksetID: ws.ID,
-			Workset:   ws.Name,
-			Op:        "remove",
-			FactID:    e.RefID(),
-			From:      e.Phase,
-			By:        by,
-			At:        now,
-		})
-	}
-	if jerr := c.appendWorksetJournals(ctx, journal); jerr != nil {
-		return ws, fmt.Errorf("remove entries: workset %q was updated, the journal entry lagged: %w", ws.Name, jerr)
-	}
-	return ws, nil
+	return nil, lastErr
 }
 
 // SetPhases moves entries to a new phase. All fact ids are validated before
@@ -444,6 +469,9 @@ func (c *Client) SetPhases(ctx context.Context, name string, in WorksetPhaseChan
 			// A claim written by next is author@host; the same author without the
 			// host still owns it for phase changes.
 			lockOwner := claimOwnerFor(e.PhaseBy, in.By)
+			// LockAt folds a live lease into the claim clock: a leased entry is not
+			// stale just because phase_at is old.
+			lockAt := e.LockAt()
 			if e.Phase == in.To && !model.ClaimHeld(e.Phase, lockOwner, in.By) {
 				// Repeating the same phase is a no-op: a retry for the owner, and an
 				// unlocked phase (todo/testing/done/cancelled/failed) has no claim to
@@ -456,10 +484,14 @@ func (c *Client) SetPhases(ctx context.Context, name string, in WorksetPhaseChan
 				plan = append(plan, planItem{idx: idx, from: e.Phase, phaseChange: false})
 				continue
 			}
-			if !model.TransitionAllowed(e.Phase, in.To, lockOwner, in.By, e.PhaseAt, now, takeoverAfter, in.Takeover) {
-				if model.Locked(e.Phase, in.To, lockOwner, in.By, e.PhaseAt, now, takeoverAfter) {
-					return nil, fmt.Errorf("%w: workset %q fact %q: phase_by=%q phase_at=%s (phase %q): use --takeover or move to todo first",
-						ErrWorksetLocked, ws.Name, id, e.PhaseBy, e.PhaseAt.UTC().Format(time.RFC3339), e.Phase)
+			if !model.TransitionAllowed(e.Phase, in.To, lockOwner, in.By, lockAt, now, takeoverAfter, in.Takeover) {
+				if model.Locked(e.Phase, in.To, lockOwner, in.By, lockAt, now, takeoverAfter) {
+					lease := ""
+					if e.LeaseUntil != nil {
+						lease = " lease_until=" + e.LeaseUntil.UTC().Format(time.RFC3339)
+					}
+					return nil, fmt.Errorf("%w: workset %q fact %q: phase_by=%q phase_at=%s%s (phase %q): use --takeover or move to todo first",
+						ErrWorksetLocked, ws.Name, id, e.PhaseBy, e.PhaseAt.UTC().Format(time.RFC3339), lease, e.Phase)
 				}
 				return nil, fmt.Errorf("set phase: workset %q fact %q cannot move from %q to %q", ws.Name, id, e.Phase, in.To)
 			}
@@ -467,7 +499,7 @@ func (c *Client) SetPhases(ctx context.Context, name string, in WorksetPhaseChan
 			// the strict rule (staleness included) refuses them. A claim crossed
 			// without the flag is a stale takeover: the holder went quiet past the
 			// window and the move needed neither the flag nor a release to todo.
-			takeoverRequired := !model.TransitionAllowed(e.Phase, in.To, lockOwner, in.By, e.PhaseAt, now, takeoverAfter, false)
+			takeoverRequired := !model.TransitionAllowed(e.Phase, in.To, lockOwner, in.By, lockAt, now, takeoverAfter, false)
 			takeover := ""
 			if model.ClaimHeld(e.Phase, lockOwner, in.By) && in.To != model.PhaseTodo {
 				if takeoverRequired {
@@ -490,6 +522,11 @@ func (c *Client) SetPhases(ctx context.Context, name string, in WorksetPhaseChan
 				e.Phase = in.To
 				e.PhaseBy = in.By
 				e.PhaseAt = now
+				if p.from == model.PhaseInProgress || p.from == model.PhaseBlocked {
+					// The lease belongs to the queue claim being left. Keeping it would
+					// leave a todo entry with a future deadline that no claim answers.
+					e.LeaseUntil = nil
+				}
 			}
 			if in.Priority != nil {
 				e.Priority = *in.Priority
@@ -506,18 +543,23 @@ func (c *Client) SetPhases(ctx context.Context, name string, in WorksetPhaseChan
 			case p.takeoverRequired:
 				op = "takeover"
 			}
-			journal = append(journal, model.WorksetJournalEntry{
+			row := model.WorksetJournalEntry{
 				WorksetID: ws.ID,
 				Workset:   ws.Name,
 				Op:        op,
 				Takeover:  p.takeover,
 				FactID:    e.RefID(),
-				From:      p.from,
-				To:        in.To,
 				Note:      in.Note,
 				By:        in.By,
 				At:        now,
-			})
+			}
+			if p.phaseChange {
+				// From/To describe a movement. A note/priority update leaves the phase
+				// where it was, and writing from==to would read as a real transition in
+				// the audit.
+				row.From, row.To = p.from, in.To
+			}
+			journal = append(journal, row)
 		}
 		ws.UpdatedAt = now
 		if in.By != "" {
@@ -546,54 +588,67 @@ func (c *Client) SetPhases(ctx context.Context, name string, in WorksetPhaseChan
 // is dropped from the alias list if it was there. A target already held by
 // another workset is refused — but a target that resolves back to THIS
 // document (it is already one of its aliases) is fine.
+//
+// A CAS conflict re-reads and re-applies the rename (three retries, like
+// SetPhases): the target availability is re-checked against the fresh state, so
+// a concurrent rename cannot be silently overwritten.
 func (c *Client) RenameWorkset(ctx context.Context, name, newName, by string) (*model.Workset, error) {
 	target, err := model.NormalizeName(newName)
 	if err != nil {
 		return nil, contractErrorf("rename workset: %v", err)
 	}
-	ws, seqNo, primaryTerm, err := c.resolveWorkset(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	if target == ws.Name {
+	const retries = 3
+	var lastErr error
+	for attempt := 0; attempt <= retries; attempt++ {
+		ws, seqNo, primaryTerm, err := c.resolveWorkset(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if target == ws.Name {
+			return ws, nil
+		}
+		existing, _, _, rerr := c.resolveWorkset(ctx, target)
+		switch {
+		case rerr == nil:
+			if existing.ID != ws.ID {
+				return nil, fmt.Errorf("%w: %q is already used by workset %q (id %s): choose another name",
+					ErrWorksetExists, target, existing.Name, existing.ID)
+			}
+		case errors.Is(rerr, ErrWorksetNotFound):
+			// Free: proceed.
+		default:
+			return nil, rerr
+		}
+
+		now := time.Now().UTC()
+		oldName := ws.Name
+		ws.Aliases = appendWorksetAlias(ws.Aliases, oldName, target)
+		ws.Name = target
+		ws.UpdatedAt = now
+		if by != "" {
+			ws.UpdatedBy = by
+		}
+		ws.Version++
+		if err := c.putWorksetCAS(ctx, ws, seqNo, primaryTerm, "rename workset"); err != nil {
+			if !errors.Is(err, ErrWorksetConflict) {
+				return nil, err
+			}
+			lastErr = err
+			continue
+		}
+		if jerr := c.appendWorksetJournal(ctx, model.WorksetJournalEntry{
+			WorksetID: ws.ID,
+			Workset:   ws.Name,
+			Op:        "rename",
+			Note:      "from " + oldName,
+			By:        by,
+			At:        now,
+		}); jerr != nil {
+			return ws, fmt.Errorf("rename workset: renamed %q to %q, the journal entry lagged: %w", oldName, target, jerr)
+		}
 		return ws, nil
 	}
-	existing, _, _, rerr := c.resolveWorkset(ctx, target)
-	switch {
-	case rerr == nil:
-		if existing.ID != ws.ID {
-			return nil, fmt.Errorf("%w: %q is already used by workset %q (id %s): choose another name",
-				ErrWorksetExists, target, existing.Name, existing.ID)
-		}
-	case errors.Is(rerr, ErrWorksetNotFound):
-		// Free: proceed.
-	default:
-		return nil, rerr
-	}
-
-	now := time.Now().UTC()
-	oldName := ws.Name
-	ws.Aliases = appendWorksetAlias(ws.Aliases, oldName, target)
-	ws.Name = target
-	ws.UpdatedAt = now
-	if by != "" {
-		ws.UpdatedBy = by
-	}
-	ws.Version++
-	if err := c.putWorksetCAS(ctx, ws, seqNo, primaryTerm, "rename workset"); err != nil {
-		return nil, err
-	}
-	if jerr := c.appendWorksetJournal(ctx, model.WorksetJournalEntry{
-		WorksetID: ws.ID,
-		Workset:   ws.Name,
-		Op:        "rename",
-		Note:      "from " + oldName,
-		By:        by,
-		At:        now,
-	}); jerr != nil {
-		return ws, fmt.Errorf("rename workset: renamed %q to %q, the journal entry lagged: %w", oldName, target, jerr)
-	}
-	return ws, nil
+	return nil, lastErr
 }
 
 // DeleteWorkset removes a workset by id, CAS-conditioned on the read that
@@ -756,11 +811,14 @@ func (c *Client) NextEntry(ctx context.Context, name, by, host string, takeover 
 		e := &ws.Entries[idx]
 		from, oldOwner := e.Phase, e.PhaseBy
 		lockOwner := claimOwnerFor(oldOwner, by)
-		if !model.TransitionAllowed(from, model.PhaseInProgress, lockOwner, by, e.PhaseAt, now, window, takeover) {
+		// A live lease renews the claim, so staleness runs from max(phase_at,
+		// lease_until) rather than from the phase change alone.
+		lockAt := e.LockAt()
+		if !model.TransitionAllowed(from, model.PhaseInProgress, lockOwner, by, lockAt, now, window, takeover) {
 			return nil, nil, fmt.Errorf("%w: workset %q ref %q: phase_by=%q phase_at=%s: use --takeover to break the claim",
 				ErrWorksetLocked, ws.Name, e.RefID(), oldOwner, e.PhaseAt.UTC().Format(time.RFC3339))
 		}
-		takeoverRequired := !model.TransitionAllowed(from, model.PhaseInProgress, lockOwner, by, e.PhaseAt, now, window, false)
+		takeoverRequired := !model.TransitionAllowed(from, model.PhaseInProgress, lockOwner, by, lockAt, now, window, false)
 		e.Phase = model.PhaseInProgress
 		e.PhaseBy = claimBy
 		e.PhaseAt = now
@@ -768,6 +826,10 @@ func (c *Client) NextEntry(ctx context.Context, name, by, host string, takeover 
 		if window > 0 {
 			lease := now.Add(window)
 			e.LeaseUntil = &lease
+		} else {
+			// No lease window: a stale lease from an earlier claim must not
+			// survive into this one.
+			e.LeaseUntil = nil
 		}
 		ws.UpdatedAt = now
 		ws.UpdatedBy = by
@@ -949,7 +1011,8 @@ func (c *Client) GetWorksetByID(ctx context.Context, id string) (*model.Workset,
 
 // WorksetCheckFinding is one problem found by CheckWorkset.
 type WorksetCheckFinding struct {
-	// Kind is cycle | dangling_workset | missing_fact | duplicate.
+	// Kind is cycle | dangling_workset | missing_fact | duplicate |
+	// empty_reference.
 	Kind   string
 	Parent string   // workset that owns the broken or duplicated reference
 	Ref    string   // reference label (fact id, workset id or workset name)
@@ -968,10 +1031,11 @@ type WorksetCheckReport struct {
 func (r *WorksetCheckReport) Clean() bool { return r != nil && len(r.Findings) == 0 }
 
 // CheckWorkset walks a workset and its nested workset references read-only and
-// reports cycles, dangling workset links, references to missing facts and
-// duplicate references. The walk is a DFS with a visited set (a DAG node is
-// inspected once) and an on-path set (a back edge is a cycle, and the finding
-// names the closed chain and the workset that owns it).
+// reports cycles, dangling workset links, references to missing facts,
+// duplicate references and entries that carry no reference id at all. The walk
+// is a DFS with a visited set (a DAG node is inspected once) and an on-path set
+// (a back edge is a cycle, and the finding names the closed chain and the
+// workset that owns it).
 func (c *Client) CheckWorkset(ctx context.Context, name string) (*WorksetCheckReport, error) {
 	root, err := c.GetWorkset(ctx, name)
 	if err != nil {
@@ -997,6 +1061,16 @@ func (c *Client) CheckWorkset(ctx context.Context, name string) (*WorksetCheckRe
 		seen := make(map[string]int, len(ws.Entries))
 		for _, e := range ws.Entries {
 			rep.Entries++
+			if e.RefID() == "" {
+				// No id: the reference cannot be resolved or followed. This is the
+				// signature of a v2 entry rewritten by an older binary, which drops
+				// kind/workset_id; report it instead of skipping the row silently.
+				rep.Findings = append(rep.Findings, WorksetCheckFinding{
+					Kind: "empty_reference", Parent: ws.Name, Ref: refLabel(e), Chain: appendPath(nil, chain...),
+					Detail: "the reference carries no id (a pre-v2 writer may have dropped kind/workset_id): re-add the entry",
+				})
+				continue
+			}
 			key := entryRefKey(e)
 			seen[key]++
 			if seen[key] == 2 {
@@ -1006,13 +1080,6 @@ func (c *Client) CheckWorkset(ctx context.Context, name string) (*WorksetCheckRe
 				})
 			}
 			if e.EffectiveKind() == model.KindWorkset {
-				if e.WorksetID == "" {
-					rep.Findings = append(rep.Findings, WorksetCheckFinding{
-						Kind: "dangling_workset", Parent: ws.Name, Ref: "(empty id)", Chain: appendPath(nil, chain...),
-						Detail: "a workset reference carries no workset id",
-					})
-					continue
-				}
 				child, _, _, derr := c.getWorksetVersion(ctx, e.WorksetID)
 				if derr != nil {
 					if errors.Is(derr, ErrWorksetNotFound) {
