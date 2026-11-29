@@ -670,17 +670,31 @@ func readJobLogText(ctx context.Context, api jobAPI, cfg *config.Config, id stri
 	final := j.FinalDocHash != ""
 	var text string
 	var chunks []model.JobLogChunk
+	segments := len(j.LogDocHashes)
 	if final {
-		doc, derr := api.GetDocByHash(ctx, j.FinalDocHash)
-		if derr != nil {
-			return "", true, "", fmt.Errorf("job log: read consolidated document %s: %w", j.FinalDocHash, derr)
+		// A long job is consolidated one document per segment. "The log" is all
+		// of them in order; an explicit --segment picks one. Reading only the
+		// last document silently hid everything before the rotation.
+		hashes := j.LogDocHashes
+		if len(hashes) == 0 {
+			hashes = []string{j.FinalDocHash}
+		}
+		if segment >= 0 {
+			if segment >= len(hashes) {
+				return "", true, fmt.Sprintf("segment %d does not exist: the job has %d segment(s) (0..%d)",
+					segment, len(hashes), len(hashes)-1), nil
+			}
+			hashes = hashes[segment : segment+1]
 		}
 		var b strings.Builder
-		for i, s := range doc.Sections {
-			if i > 0 {
-				b.WriteByte('\n')
+		for _, hash := range hashes {
+			doc, derr := api.GetDocByHash(ctx, hash)
+			if derr != nil {
+				return "", true, "", fmt.Errorf("job log: read consolidated document %s: %w", hash, derr)
 			}
-			b.WriteString(s.Text)
+			for _, s := range doc.Sections {
+				b.WriteString(s.Text)
+			}
 		}
 		text = b.String()
 	} else {
@@ -703,19 +717,29 @@ func readJobLogText(ctx context.Context, api jobAPI, cfg *config.Config, id stri
 	for _, chunk := range chunks {
 		bytes += int64(len(chunk.Text))
 	}
-	return "", final, jobLogNote(j, cfg, chunks, bytes, grep, time.Now().UTC()), nil
+	return "", final, jobLogNote(j, cfg, final, segments, chunks, bytes, grep, time.Now().UTC()), nil
 }
 
 // jobLogNote explains an empty answer. Printing nothing reads as "the job wrote
 // nothing", which is wrong in the most common early case: the live stream holds
 // back a redaction window until more output arrives, so a quiet job legitimately
-// shows no lines for its first few kilobytes.
-func jobLogNote(j *model.Job, cfg *config.Config, chunks []model.JobLogChunk, bytes int64, grep string, now time.Time) string {
+// shows no lines for its first few kilobytes. A grep that matches nothing is a
+// different answer again, and must not be reported as an empty job.
+func jobLogNote(j *model.Job, cfg *config.Config, final bool, segments int, chunks []model.JobLogChunk, bytes int64, grep string, now time.Time) string {
 	if j == nil {
 		return ""
 	}
 	state := j.EffectiveState(now)
+	if grep != "" {
+		if final {
+			return fmt.Sprintf("no lines match %q in the consolidated output (%d segment(s)); try without --grep or read one segment with --segment",
+				grep, segments)
+		}
+		return fmt.Sprintf("no lines match %q in %d chunk(s), %s streamed", grep, len(chunks), jobHumanBytes(bytes))
+	}
 	switch {
+	case final:
+		return fmt.Sprintf("the consolidated output is empty (%d segment(s))", segments)
 	case len(chunks) == 0 && model.ActiveJobState(j.State):
 		window := int64(0)
 		if cfg != nil {
@@ -728,8 +752,6 @@ func jobLogNote(j *model.Job, cfg *config.Config, chunks []model.JobLogChunk, by
 			jobHumanBytes(window), state, jobHumanAge(j.HeartbeatAge(now)))
 	case len(chunks) == 0:
 		return fmt.Sprintf("no output was recorded: the job finished as %s without writing anything", state)
-	case grep != "":
-		return fmt.Sprintf("no lines match %q in %d chunk(s), %s streamed", grep, len(chunks), jobHumanBytes(bytes))
 	default:
 		return fmt.Sprintf("the streamed output is empty (%d chunk(s), %s)", len(chunks), jobHumanBytes(bytes))
 	}

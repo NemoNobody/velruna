@@ -506,25 +506,28 @@ func TestJobLogNoteExplainsEmptyAnswers(t *testing.T) {
 	cfg := &config.Config{JobRedactTailBytes: 8 << 10}
 	running := &model.Job{State: model.JobRunning, HeartbeatInterval: 5, HeartbeatAt: now.Add(-2 * time.Second)}
 
-	note := jobLogNote(running, cfg, nil, 0, "", now)
+	note := jobLogNote(running, cfg, false, 0, nil, 0, "", now)
 	if !strings.Contains(note, "no output yet") || !strings.Contains(note, "8.0 KiB") {
 		t.Errorf("running job note = %q, want the buffered-window explanation", note)
 	}
 
-	if note := jobLogNote(running, &config.Config{}, nil, 0, "", now); !strings.Contains(note, "retry in a moment") {
+	if note := jobLogNote(running, &config.Config{}, false, 0, nil, 0, "", now); !strings.Contains(note, "retry in a moment") {
 		t.Errorf("window-off note = %q, want a plain retry hint", note)
 	}
 
 	done := &model.Job{State: model.JobDone}
-	if note := jobLogNote(done, cfg, nil, 0, "", now); !strings.Contains(note, "no output was recorded") {
+	if note := jobLogNote(done, cfg, false, 0, nil, 0, "", now); !strings.Contains(note, "no output was recorded") {
 		t.Errorf("finished-empty note = %q, want the honest wrote-nothing answer", note)
 	}
 
 	chunks := []model.JobLogChunk{{Text: "aaa"}}
-	if note := jobLogNote(done, cfg, chunks, 3, "zzz", now); !strings.Contains(note, "no lines match") {
+	if note := jobLogNote(done, cfg, false, 0, chunks, 3, "zzz", now); !strings.Contains(note, "no lines match") {
 		t.Errorf("grep note = %q, want a no-match explanation", note)
 	}
-	if note := jobLogNote(done, cfg, chunks, 3, "", now); !strings.Contains(note, "streamed output is empty") {
+	if note := jobLogNote(done, cfg, true, 2, nil, 0, "zzz", now); !strings.Contains(note, "consolidated output") {
+		t.Errorf("final-doc grep note = %q, want a consolidated-output hint", note)
+	}
+	if note := jobLogNote(done, cfg, false, 0, chunks, 3, "", now); !strings.Contains(note, "streamed output is empty") {
 		t.Errorf("empty-stream note = %q", note)
 	}
 }
