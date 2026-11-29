@@ -477,6 +477,11 @@ func (c *Client) AppendJobLogChunk(ctx context.Context, chunk *model.JobLogChunk
 		Body:       bytes.NewReader(body),
 		Params: opensearchapi.IndexParams{
 			OpType: "create",
+			// wait_for, not fire-and-forget: consolidation reads the chunks the
+			// moment the command exits, and live `job log` must not lie about a
+			// chunk that was already accepted. Chunks are large (64 KiB), so the
+			// refresh cost is paid once per chunk, not per line.
+			Refresh: "wait_for",
 		},
 	})
 	if err != nil {
