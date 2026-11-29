@@ -371,6 +371,8 @@ func goFilesUnder(t *testing.T, dir string) []string {
 // a real hint, the hint is wrong, not the guard.
 var proseAfterVelruna = map[string]bool{
 	"assumes": true, "before": true, "index": true, "indices": true,
+	// "the velruna server's directory" (cmd/tools_jobs.go) is prose, not `velruna server`.
+	"server": true,
 }
 
 // nonToolTokens: velruna_-prefixed identifiers that are stored field/key

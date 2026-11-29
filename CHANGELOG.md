@@ -6,6 +6,39 @@ under `## Unreleased`; the release commit moves that section under its version
 number (`.github/workflows/release.yml` reads the heading to build the release
 notes).
 
+## Unreleased
+
+### Added
+
+- Async jobs: `velruna job start|status|log|cancel|gc` and the
+  `velruna_job_start` / `velruna_job_status` / `velruna_job_log` /
+  `velruna_job_cancel` MCP tools run a long exec or fetch detached from the
+  calling session. Job state and a heartbeat live in the separate
+  `velruna-jobs` index; the live log is streamed in chunks (segments capped by
+  `job_log_segment_bytes`) and consolidated into one document when the job
+  finishes; soft concurrency limits (`job_max_exec`, `job_max_fetch`,
+  `job_max_total`, `job_fetch_per_host`, counted from the store at start time)
+  keep a burst of builds and fetches from starving the machine; argv is
+  redacted before it is stored.
+- config: `jobs_index_name`, `job_logs_index_prefix`, `job_keep_days`,
+  `job_log_keep_days`, `job_log_segment_bytes`, `job_log_max_total_bytes`,
+  `job_heartbeat_seconds`, `job_start_grace_ms`, `job_timeout_minutes`,
+  `job_max_exec`, `job_max_fetch`, `job_max_total`, `job_fetch_per_host`,
+  `job_redact_tail_bytes` and `workset_cursor_ttl_days`; the defaults are
+  listed in `velruna.conf.example`.
+
+### Changed
+
+- Worksets v2: nested worksets (a workset can reference other worksets, with a
+  cycle check), `workset next` (atomic claim of the next queue entry),
+  `workset check` (read-only integrity walk over nested references) and
+  `show --expand [--depth N]`; per-entry `priority`, `lease_until`, `attempts`
+  and the `failed` phase; per-agent cursors now expire after
+  `workset_cursor_ttl_days` of inactivity.
+- **Worksets store schema marker bumped to 2: older binaries refuse to work
+  with the store.** Upgrade every client that shares the worksets index before
+  writing to it.
+
 ## v0.9.6 — 2026-11-25
 
 ### Added

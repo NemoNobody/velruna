@@ -3,10 +3,12 @@
 A workset is a **named, ordered list of references to verified facts**, shared
 between agents working on one project. It answers "what is the current line of
 work on this project, in what order, who holds which item" — and nothing else.
-It is deliberately **not a tracker**: no priorities, no deadlines, no subtasks,
-no comment threads. The work units are facts the store already carries (with
+It is deliberately **not a tracker**: no deadlines, no comment threads, no
+per-user assignment. The work units are facts the store already carries (with
 their own status, age and history); a workset only orders them, marks where
-each one stands, and says who moved it last.
+each one stands, and says who moved it last. v2 adds a queue priority and
+nested workset references (a workset can list another workset), still as
+ordering metadata, not as a task hierarchy with its own lifecycle.
 
 Because it stores references, not copies, it stays cheap: a fact correction
 never has to touch the worksets that list it.
@@ -18,27 +20,44 @@ One document per workset, in the worksets index:
 | Field | Purpose |
 |---|---|
 | `id` | stable UUID |
+| `schema_v` | document schema stamp (`2` from this binary); it survives a lost index `_meta` marker |
 | `name` | unique slug — the handle the CLI and MCP tools use; names are **globally unique** (the project is a label, not a namespace) |
 | `aliases` | former names, collected by `rename` — a session holding the old handle still finds the workset |
 | `project` | label, default `global` |
 | `entries` | the ordered list (below); order is the reading order |
-| `cursors` | per-reader reading positions (below); at most 20, no time-based expiry |
+| `cursors` | per-reader reading positions (below); at most 20, lazily expired after `workset_cursor_ttl_days` |
 | `created_at` / `updated_at` | timestamps |
 | `created_by` / `updated_by` | authorship labels — the same self-reported audit metadata facts carry |
 | `version` | human-readable write counter; the compare-and-swap itself is conditioned on `_seq_no`/`_primary_term` |
 
 ## Entries
 
-An entry is a reference to one fact plus its work state:
+An entry is a reference to one fact — or, in v2, to another workset — plus its
+work state:
 
 | Field | Purpose |
 |---|---|
-| `fact_id` | the fact's stable id (UUID) |
+| `kind` | `fact \| workset`; **empty means `fact`**, so pre-v2 documents read without a migration |
+| `fact_id` | the fact's stable id (UUID); empty for a workset reference |
+| `workset_id` | the referenced workset's stable id (v2); stored by id, so a rename never breaks the link |
 | `note` | optional free text for the entry — why it is here, how to approach it |
-| `phase` | `todo \| in_progress \| blocked \| testing \| done \| cancelled` |
+| `phase` | `todo \| in_progress \| blocked \| testing \| done \| cancelled \| failed` |
 | `phase_by` | who set the current phase (the owner while a lock is held) |
 | `phase_at` | when the phase was set |
 | `added_at` / `added_by` | when and by whom the entry was added |
+| `priority` | v2 queue priority: larger is claimed first by `workset next`; `added_at` breaks ties |
+| `attempts` | v2 claim counter, bumped by `workset next` |
+| `lease_until` | v2 claim deadline written by `workset next` |
+
+### Nested worksets
+
+`add --workset <name>` stores a reference to another workset by its **stable
+id**. `workset check` walks the graph and reports a cycle, a dangling
+workset, a missing fact or a duplicate reference; `add` refuses a reference
+that would close a cycle before writing anything. `show --expand` prints the
+child summaries (name, project, phase counters), `--depth` bounds the walk
+(default 1, cap 5) and a visited set stops a cycle from looping. A cycle can
+only come from an older or hand-edited document — `add` never writes one.
 
 ### fact_state
 
@@ -47,14 +66,17 @@ At read time every entry resolves its fact against the store and carries
 never stored** — a fact's own status moves independently of the workset, and a
 copy in the entry would only be a stale lie.
 
-`missing` means the fact document itself is gone — documents are deleted by
-an admin, nothing else removes them. When an entry stops resolving to a live
-fact, the usual case is simply that the fact went `obsolete`; treat
-`missing` as "someone deleted the record", not as a broken reference.
+`missing` means the referenced document itself is gone — fact documents are
+deleted by an admin, nothing else removes them; a workset document is removed
+by `workset delete`. When an entry stops resolving to a live fact, the usual
+case is simply that the fact went `obsolete`; treat `missing` as "someone
+deleted the record", not as a broken reference.
 `unknown` means the state read did not answer for that id: a partial store
 answer, or an entry beyond the per-call state-read cap (200 ids). It is never
 treated as `verified`; `--live-only` drops it.
-`velruna workset show --live-only` hides entries whose fact is not
+A **workset reference** resolves against the worksets index instead: `verified`
+when the referenced workset exists, `missing` when it was deleted.
+`velruna workset show --live-only` hides entries whose reference is not
 `verified` — what is usually wanted when a new session re-reads a workset.
 
 ## Phases
@@ -67,23 +89,28 @@ treated as `verified`; `--live-only` drops it.
 | `testing` | declared done and under verification |
 | `done` | verified and accepted |
 | `cancelled` | closed without a result — not needed, duplicate, withdrawn |
+| `failed` | attempted and could not continue; not a verification, so it reopens only through `todo`/`in_progress` |
 
 ### Transitions
 
-| from \ to | todo | in_progress | blocked | testing | done | cancelled |
-|---|---|---|---|---|---|---|
-| todo | no-op | yes | yes | yes | no | yes |
-| in_progress | yes | takeover/no-op | yes | yes | no | yes |
-| blocked | yes | yes | no-op | yes | no | yes |
-| testing | yes | yes | yes | no-op | yes | yes |
-| done | yes | yes | no | yes | no-op | no |
-| cancelled | yes | yes | no | no | no | no-op |
+| from \ to | todo | in_progress | blocked | testing | done | cancelled | failed |
+|---|---|---|---|---|---|---|---|
+| todo | no-op | yes | yes | yes | no | yes | no |
+| in_progress | yes | takeover/no-op | yes | yes | no | yes | yes |
+| blocked | yes | yes | no-op | yes | no | yes | yes |
+| testing | yes | yes | yes | no-op | yes | yes | no |
+| done | yes | yes | no | yes | no-op | no | no |
+| cancelled | yes | yes | no | no | no | no-op | no |
+| failed | yes | yes | no | no | no | no | no-op |
 
 The rules the matrix encodes:
 
 - **`done` is reachable only from `testing`.** Nobody jumps to done: the
   `testing` phase is the verification step, and skipping it is the whole
   failure mode this state machine exists to prevent.
+- **`failed` is reached only from `in_progress`/`blocked`.** It is not a
+  verification: from `failed` only `todo` and `in_progress` reopen the item,
+  so a failed attempt cannot be marked done directly.
 - **A `cancelled` item reopens only through `todo`/`in_progress`** — back
   through the queue, not straight into work.
 - **`done -> cancelled` and `cancelled -> done` are forbidden.** A finished
@@ -115,8 +142,11 @@ not an exclusive hold on the work.
 Each author has a **reading position** in the ordered list, keyed by
 `author@host` (the author label is self-reported; the host separates two
 machines under one label). An empty author names no reader and is refused.
-At most 20 cursors per workset, least-recently-used evicted; there is **no
-time-based expiry** in v1 — a cursor lives until eviction or `--clear`.
+At most 20 cursors per workset, least-recently-used evicted. A cursor is
+**expired lazily**: the next mutation of the workset (`add`, `remove`,
+`phase`, `cursor`) drops cursors untouched for longer than
+`workset_cursor_ttl_days` (default 7; `0` disables the expiry). The expiry is
+not journaled — cursors are navigation state, not work.
 
 Cursor moves are **never journaled** — that would drown the audit in traffic;
 phase changes and composition changes (add/remove/rename/create/delete) are.
@@ -143,8 +173,11 @@ entry. Both describe the whole workset even when the table is filtered by
 An append-only journal (one entry per event, never rewritten) records:
 
 ```
-create | add | remove | rename | delete | phase | takeover | note
+create | add | remove | rename | delete | phase | takeover | note | priority
 ```
+
+`next` claims are journaled as `phase` (or `takeover` when the explicit flag was
+required). `priority` records a priority-only change.
 
 each with the author, the time and an optional note. Rows are ordered by the
 store-stamped ingest time (`ingest_at`), not the writer clock; the entry's own
@@ -173,18 +206,31 @@ next session should know the `done` is one agent's word.
 ```
 velruna workset create <name> [--project <p>]
 velruna workset list [--project <p>]
-velruna workset show <name> [--after N] [--before N] [--limit N] [--phase <p>,...] [--live-only] [--journal N]
-velruna workset add <name> <fact-id>... [--phase <p>] [--note <s>]
+velruna workset show <name> [--after N] [--before N] [--limit N] [--phase <p>,...] [--live-only] [--journal N] [--expand [--depth N] [--with-facts]]
+velruna workset add <name> [<fact-id>...] [--fact <id>]... [--workset <name>]... [--phase <p>] [--note <s>] [--priority N]
 velruna workset remove <name> <fact-id>...
-velruna workset phase <name> <fact-id>... --to <p> [--note <s>] [--takeover] [--takeover-after 90s]
+velruna workset phase <name> <fact-id>... --to <p> [--note <s>] [--priority N] [--takeover] [--takeover-after 90s]
+velruna workset next <name> [--takeover]
+velruna workset check <name>
 velruna workset rename <name> <new-name>
 velruna workset delete <name> --yes
 velruna workset cursor <name> [--at N | --clear] [--author A] [--host H]
 ```
 
-`add`, `remove` and `phase` accept several fact ids in one call, so a batch
+`add`, `remove` and `phase` accept several references in one call, so a batch
 composition change is one document write, not N. `delete` refuses without
 `--yes`; `cursor` without `--at`/`--clear` only prints the current position.
+
+`next` is the queue primitive: it claims the highest `priority`, then the
+oldest `added_at`, moves it to `in_progress` owned by `author@host`, and bumps
+`attempts`/`lease_until`. Two concurrent calls never win the same entry; the
+loser gets the next one or `queue empty` (exit 0). `--takeover` extends the
+candidates to `in_progress`/`blocked` rows when no `todo` row remains.
+
+`check` is read-only: it walks nested references and reports cycles, dangling
+worksets, missing facts and duplicates, with the chain and the parent that owns
+the broken link. It exits **1** when anything is found and **0** on a clean
+workset.
 
 A new entry starts at `todo`. **`add --phase` accepts every phase**
 (`todo | in_progress | blocked | testing | done | cancelled`): it is the
@@ -196,9 +242,12 @@ need no work here, so they never pass through `testing` on this workset.
 ```bash
 velruna workset create checkout-flow --project store
 velruna workset add checkout-flow <fact-id> <fact-id> --note "queue for review"
+velruna workset add checkout-flow --workset review-backlog --priority 5
+velruna workset next checkout-flow
 velruna workset phase checkout-flow <fact-id> --to in_progress
 velruna workset cursor checkout-flow --at 3
-velruna workset show checkout-flow --live-only --journal 20
+velruna workset show checkout-flow --live-only --journal 20 --expand --depth 2
+velruna workset check checkout-flow
 velruna workset delete checkout-flow --yes
 ```
 
@@ -208,10 +257,11 @@ velruna workset delete checkout-flow --yes
 |---|---|
 | `velruna_workset_create` | Create a workset |
 | `velruna_workset_list` | List worksets (by name/project) |
-| `velruna_workset_show` | Read one workset: entries, computed `fact_state`, phases, cursors |
-| `velruna_workset_add` | Add fact references (several per call; optional `phase`) |
+| `velruna_workset_show` | Read one workset: entries, computed `fact_state`, phases, cursors; `expand`/`depth`/`with_facts` walk nested worksets |
+| `velruna_workset_add` | Add fact ids and/or nested `worksets` (several per call; optional `phase`, `priority`) |
 | `velruna_workset_remove` | Remove references |
-| `velruna_workset_phase` | Move an entry's phase (`takeover` when required) |
+| `velruna_workset_phase` | Move an entry's phase (`takeover` when required; `priority` update) |
+| `velruna_workset_next` | Claim the next queue entry atomically (`takeover`, `queue_empty`) |
 | `velruna_workset_rename` | Rename (old name goes to `aliases`) |
 | `velruna_workset_delete` | Delete a workset (requires `confirm: true`) |
 | `velruna_workset_cursor` | Set the calling author's reading position |
@@ -225,12 +275,23 @@ Registration and general MCP behavior: [docs/mcp.md](mcp.md).
 | `worksets_index_name` | `velruna-worksets` | The workset documents index |
 | `worksets_history_index_period` | *(empty — inherits `history_index_period`)* | Journal granularity (`day\|week\|month\|quarter\|year`); one setting aligns every journal by default, a dedicated value may differ |
 | `workset_takeover_seconds` | `3600` | Ownership-lock lifetime; must be > 0 (a zero window would defeat the lock entirely) |
+| `workset_cursor_ttl_days` | `7` | Lazy cursor expiry in days; `0` disables it, a negative value is refused |
 
 ## Storage
 
 Two indices, same shape as the facts journal: `velruna-worksets` holds the
 workset documents, `velruna-worksets-history-<period>` holds the audit journal
 (one index per period, e.g. `...-history-2026-11`).
+
+The documents are **schema v2** and additive over v1: an older document reads
+without a migration (`kind` empty means fact, `entries`/`cursors` stay stored-only
+objects). The index `_meta` marker is reconciled only with a `PUT /<index>/_mapping`
+whose body carries **only `_meta`** — no fields are added on a read path. If that
+write is refused (403/401), v2-only commands (`add --workset`, `next`, `priority`,
+`failed`) **fail closed** with an actionable error (grant mapping write / check the
+role), while v1 commands keep working; every document also carries `schema_v: 2`,
+so the marker survives a lost `_meta`. A marker *newer* than this binary is
+refused for every command.
 
 Every write to a workset document is a **compare-and-swap conditioned on
 `_seq_no` and `_primary_term`** (the pair read with the document; `version` is

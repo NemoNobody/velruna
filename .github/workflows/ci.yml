@@ -62,7 +62,9 @@ jobs:
       - name: Build
         run: go build ./...
       - name: Test platform-neutral packages
-        run: go test ./internal/model/ ./internal/config/ ./internal/secretguard/
+        run: >-
+          go test ./internal/model/ ./internal/config/ ./internal/secretguard/
+          ./internal/job/
       - name: Keyring integration (Credential Manager)
         run: go test ./internal/keyring/ -v
         env:
