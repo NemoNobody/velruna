@@ -54,11 +54,8 @@ func spawnDetachedWorker(spec *job.Spec) (<-chan error, error) {
 		return nil, fmt.Errorf("spawn job: close spec pipe: %w", closeErr)
 	}
 
-	cmd := exec.Command(exe, "job", "__run")
+	cmd := newWorkerCmd(exe)
 	cmd.Stdin = pr
-	cmd.Stdout = nil // /dev/null: never touch the parent's JSON-RPC stream
-	cmd.Stderr = nil
-	detachJobProcess(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = pr.Close()
 		return nil, fmt.Errorf("spawn job: %w", err)
@@ -70,6 +67,19 @@ func spawnDetachedWorker(spec *job.Spec) (<-chan error, error) {
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
 	return exited, nil
+}
+
+// newWorkerCmd builds the detached worker command. Stdout and Stderr are left
+// nil on purpose: os/exec connects them to the null device, and inheriting the
+// parent's descriptors would let one stray write from a job corrupt the MCP
+// server's JSON-RPC stream. The invariant has its own test, because a spawn that
+// looks fine on a CLI run is exactly the one that breaks the server.
+func newWorkerCmd(exe string) *exec.Cmd {
+	cmd := exec.Command(exe, "job", "__run")
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	detachJobProcess(cmd)
+	return cmd
 }
 
 // detachJobProcess puts the worker in its own session (unix) or a detached
