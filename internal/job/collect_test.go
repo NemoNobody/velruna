@@ -13,9 +13,10 @@ import (
 // fakeLogStore is the narrow JobLogStore a consolidation test needs: chunks in,
 // one stored capture out.
 type fakeLogStore struct {
-	chunks  map[int][]model.JobLogChunk
-	stored  map[string]client.CapturedInput
-	readErr error
+	chunks    map[int][]model.JobLogChunk
+	stored    map[string]client.CapturedInput
+	readErr   error
+	truncated bool
 }
 
 func newFakeLogStore() *fakeLogStore {
@@ -34,7 +35,7 @@ func (f *fakeLogStore) ReadJobLogChunks(ctx context.Context, jobID string, segme
 
 func (f *fakeLogStore) StoreCaptured(ctx context.Context, in client.CapturedInput) (*client.ExecResult, error) {
 	f.stored[in.Key] = in
-	return &client.ExecResult{Status: "changed", DocHash: in.Key}, nil
+	return &client.ExecResult{Status: "changed", DocHash: in.Key, Truncated: f.truncated}, nil
 }
 
 func TestCollectSegmentConcatenatesChunks(t *testing.T) {
@@ -46,9 +47,12 @@ func TestCollectSegmentConcatenatesChunks(t *testing.T) {
 	// A chunk from another segment must never leak into this document.
 	store.chunks[0] = append(store.chunks[0], model.JobLogChunk{JobID: "j1", Segment: 1, Seq: 3, Text: "other"})
 
-	hash, err := CollectSegment(context.Background(), store, "j1", 0)
+	hash, truncated, err := CollectSegment(context.Background(), store, "j1", 0, client.DefaultExecMaxBytes)
 	if err != nil {
 		t.Fatalf("CollectSegment: %v", err)
+	}
+	if truncated {
+		t.Error("truncated = true for a small segment")
 	}
 	if len(hash) != 64 {
 		t.Fatalf("hash = %q, want a 64-char doc id", hash)
@@ -73,7 +77,7 @@ func TestCollectSegmentEmptyProducesEmptyHash(t *testing.T) {
 	store.chunks[0] = []model.JobLogChunk{
 		{JobID: "j1", Segment: 0, Seq: 1, Text: ""},
 	}
-	hash, err := CollectSegment(context.Background(), store, "j1", 0)
+	hash, _, err := CollectSegment(context.Background(), store, "j1", 0, client.DefaultExecMaxBytes)
 	if err != nil {
 		t.Fatalf("CollectSegment: %v", err)
 	}
@@ -88,8 +92,33 @@ func TestCollectSegmentEmptyProducesEmptyHash(t *testing.T) {
 func TestCollectSegmentPropagatesReadErrors(t *testing.T) {
 	store := newFakeLogStore()
 	store.readErr = errors.New("store down")
-	if _, err := CollectSegment(context.Background(), store, "j1", 0); err == nil {
+	if _, _, err := CollectSegment(context.Background(), store, "j1", 0, client.DefaultExecMaxBytes); err == nil {
 		t.Fatal("a read failure must not be reported as an empty segment")
+	}
+}
+
+// TestCollectSegmentUsesTheCallerBudget pins both halves of the consolidation
+// fix: the budget is what the caller passed (not the exec default, which could
+// be smaller than the segment), and a truncated store answer is reported.
+func TestCollectSegmentUsesTheCallerBudget(t *testing.T) {
+	store := newFakeLogStore()
+	store.truncated = true
+	store.chunks[0] = []model.JobLogChunk{{JobID: "j1", Segment: 0, Seq: 1, Text: "long output"}}
+
+	const budget int64 = 8 << 20
+	hash, truncated, err := CollectSegment(context.Background(), store, "j1", 0, budget)
+	if err != nil {
+		t.Fatalf("CollectSegment: %v", err)
+	}
+	if !truncated {
+		t.Error("truncated = false, want the store's truncated answer propagated")
+	}
+	in, ok := store.stored[hash]
+	if !ok {
+		t.Fatalf("nothing stored under %q; stored keys %v", hash, keysOf(store.stored))
+	}
+	if in.MaxBytes != budget {
+		t.Errorf("max bytes = %d, want the caller's %d", in.MaxBytes, budget)
 	}
 }
 

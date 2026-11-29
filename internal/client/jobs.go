@@ -39,6 +39,12 @@ var (
 // idempotent (heartbeat, cancel flag, finish), so retrying is always safe.
 const jobRetries = 3
 
+// finishJobRetries is larger than jobRetries on purpose: the terminal write
+// races the in-flight heartbeat, so a finish is the write most likely to lose a
+// burst of CAS races. Losing it leaves a job that already exited stuck in
+// `running` until its pulse ages out.
+const finishJobRetries = 6
+
 // CreateJob writes the `starting` record and proves it is readable.
 //
 // This is the preflight the whole design hangs on: a job must not begin
@@ -180,7 +186,7 @@ func (c *Client) MarkJobRunning(ctx context.Context, id string, pid int, pidStar
 // HeartbeatJob refreshes the pulse and returns the fresh record, so the worker
 // also learns about a cancel request placed from any session or host.
 func (c *Client) HeartbeatJob(ctx context.Context, id string, at time.Time) (*model.Job, error) {
-	return c.updateJob(ctx, id, "job heartbeat", func(job *model.Job) error {
+	return c.updateJob(ctx, id, "job heartbeat", jobRetries, func(job *model.Job) error {
 		if !model.ActiveJobState(job.State) {
 			return fmt.Errorf("%w: heartbeat on %q job %s", ErrJobFinished, job.State, id)
 		}
@@ -194,7 +200,7 @@ func (c *Client) HeartbeatJob(ctx context.Context, id string, at time.Time) (*mo
 // records the terminal state. A cancel racing completion is resolved by the
 // single-writer rule in FinishJob.
 func (c *Client) RequestJobCancel(ctx context.Context, id string) (*model.Job, error) {
-	return c.updateJob(ctx, id, "request job cancel", func(job *model.Job) error {
+	return c.updateJob(ctx, id, "request job cancel", jobRetries, func(job *model.Job) error {
 		if model.TerminalJobState(job.State) {
 			return fmt.Errorf("%w: job %s is already %q", ErrJobFinished, id, job.State)
 		}
@@ -218,6 +224,8 @@ type JobFinish struct {
 	LogSegments  int
 	LogBytes     int64
 	DroppedChars int64
+	StreamErrors int
+	LogTruncated bool
 	LogDocHashes []string
 	TimedOut     bool
 	At           time.Time
@@ -230,7 +238,7 @@ func (c *Client) FinishJob(ctx context.Context, id string, f JobFinish) (*model.
 	if !model.TerminalJobState(f.State) {
 		return nil, contractErrorf("finish job: %q is not a terminal state", f.State)
 	}
-	return c.updateJob(ctx, id, "finish job", func(job *model.Job) error {
+	return c.updateJob(ctx, id, "finish job", finishJobRetries, func(job *model.Job) error {
 		if model.TerminalJobState(job.State) {
 			// Idempotent: a retried finish must not rewrite a terminal record.
 			return errJobAlreadyTerminal
@@ -247,6 +255,8 @@ func (c *Client) FinishJob(ctx context.Context, id string, f JobFinish) (*model.
 		job.LogSegments = f.LogSegments
 		job.LogBytes = f.LogBytes
 		job.DroppedChars = f.DroppedChars
+		job.StreamErrors = f.StreamErrors
+		job.LogTruncated = f.LogTruncated
 		job.LogDocHashes = f.LogDocHashes
 		job.FinishedAt = jobTimePtr(f.At)
 		job.HeartbeatAt = f.At
@@ -257,10 +267,12 @@ func (c *Client) FinishJob(ctx context.Context, id string, f JobFinish) (*model.
 // errJobAlreadyTerminal is the updateJob sentinel for "nothing to change".
 var errJobAlreadyTerminal = errors.New("job already terminal")
 
-// updateJob is the CAS retry loop shared by the idempotent mutators.
-func (c *Client) updateJob(ctx context.Context, id, op string, mutate func(*model.Job) error) (*model.Job, error) {
+// updateJob is the CAS retry loop shared by the idempotent mutators. retries
+// bounds the loop: most writers pass jobRetries, finish passes more because it
+// races the pulse.
+func (c *Client) updateJob(ctx context.Context, id, op string, retries int, mutate func(*model.Job) error) (*model.Job, error) {
 	var lastErr error
-	for attempt := 0; attempt <= jobRetries; attempt++ {
+	for attempt := 0; attempt <= retries; attempt++ {
 		job, seqNo, primaryTerm, err := c.getJobVersion(ctx, id)
 		if err != nil {
 			return nil, err
@@ -280,7 +292,7 @@ func (c *Client) updateJob(ctx context.Context, id, op string, mutate func(*mode
 		}
 		return job, nil
 	}
-	return nil, fmt.Errorf("%w: %s %s after %d attempts", lastErr, op, id, jobRetries)
+	return nil, fmt.Errorf("%w: %s %s after %d attempts", lastErr, op, id, retries)
 }
 
 // JobFilter narrows a listing.
@@ -353,43 +365,67 @@ func buildListJobsBody(f JobFilter) map[string]interface{} {
 	return body
 }
 
-// CountActiveJobs counts jobs that occupy a concurrency slot. The soft limits
-// are enforced from the store (not from local files), so two agents on two
-// hosts see the same number.
-func (c *Client) CountActiveJobs(ctx context.Context, limiter model.JobLimiter, host string) (int, error) {
-	// Only work that can still run holds a slot. A record whose pulse stopped,
-	// or a `starting` row past its timeout, is the journal of a dead job: it
-	// must not eat a limit for the whole retention window, or one crashed host
-	// would block every future start.
-	now := time.Now().UTC()
-	fresh := now.Add(-time.Duration(model.JobStaleFactor) * c.jobHeartbeatInterval()).Format(time.RFC3339)
-	startingFresh := now.Add(-model.JobStartingTimeout).Format(time.RFC3339)
-	active := map[string]interface{}{
-		"bool": map[string]interface{}{
-			"minimum_should_match": 1,
-			"should": []interface{}{
-				map[string]interface{}{"bool": map[string]interface{}{"filter": []interface{}{
-					map[string]interface{}{"term": map[string]interface{}{"state": string(model.JobStarting)}},
-					map[string]interface{}{"range": map[string]interface{}{"created_at": map[string]interface{}{"gte": startingFresh}}},
-				}}},
-				map[string]interface{}{"bool": map[string]interface{}{"filter": []interface{}{
-					map[string]interface{}{"term": map[string]interface{}{"state": string(model.JobRunning)}},
-					map[string]interface{}{"range": map[string]interface{}{"heartbeat_at": map[string]interface{}{"gte": fresh}}},
-				}}},
-			},
-		},
+// activeJobScanCap bounds the active-job scan both liveness readers do. Soft
+// limits are single digits, so a store with more active rows than this is
+// already far outside the tool's design; the cap keeps one check cheap.
+const activeJobScanCap = 1000
+
+// activeJobsScopeFilter is the query half of "the same job is still active"
+// shared by CountActiveJobs and FindActiveJobByKey. It pins the states and the
+// optional scope; the freshness half is jobActiveNow, deliberately in Go: the
+// staleness threshold depends on each document's declared heartbeat_interval,
+// which a plain range query cannot read and a painless script would tie every
+// job start to cluster scripting.
+func activeJobsScopeFilter(limiter model.JobLimiter, host, keyHash string) []map[string]interface{} {
+	filters := []map[string]interface{}{
+		{"terms": map[string]interface{}{"state": []string{string(model.JobStarting), string(model.JobRunning)}}},
 	}
-	filters := []map[string]interface{}{active}
+	if keyHash != "" {
+		filters = append(filters, map[string]interface{}{"term": map[string]interface{}{"key_hash": keyHash}})
+	}
 	if limiter != "" {
 		filters = append(filters, map[string]interface{}{"term": map[string]interface{}{"limiter": string(limiter)}})
 	}
 	if host != "" {
 		filters = append(filters, map[string]interface{}{"term": map[string]interface{}{"host": host}})
 	}
+	return filters
+}
+
+// jobActiveNow reports whether a record still holds a concurrency slot right
+// now. A crashed host must not block every future start for the whole
+// retention window, so a `running` row must have a fresh pulse and a
+// `starting` row must still be inside its start grace.
+//
+// The staleness threshold is max(configured interval, the document's own
+// heartbeat_interval): a job written by a client that pulses more slowly than
+// this one must not be declared dead at this one's shorter cadence.
+func (c *Client) jobActiveNow(j *model.Job, now time.Time) bool {
+	switch j.State {
+	case model.JobStarting:
+		return now.Sub(j.CreatedAt) <= model.JobStartingTimeout
+	case model.JobRunning:
+		interval := c.jobHeartbeatInterval()
+		if j.HeartbeatInterval > 0 {
+			if d := time.Duration(j.HeartbeatInterval) * time.Second; d > interval {
+				interval = d
+			}
+		}
+		return j.HeartbeatAge(now) <= time.Duration(model.JobStaleFactor)*interval
+	}
+	return false
+}
+
+// CountActiveJobs counts jobs that occupy a concurrency slot. The soft limits
+// are enforced from the store (not from local files), so two agents on two
+// hosts see the same number.
+func (c *Client) CountActiveJobs(ctx context.Context, limiter model.JobLimiter, host string) (int, error) {
+	now := time.Now().UTC()
 	body := map[string]interface{}{
-		"size":             0,
-		"track_total_hits": true,
-		"query":            map[string]interface{}{"bool": map[string]interface{}{"filter": filters}},
+		"size": activeJobScanCap,
+		"query": map[string]interface{}{
+			"bool": map[string]interface{}{"filter": activeJobsScopeFilter(limiter, host, "")},
+		},
 	}
 	data, _ := json.Marshal(body)
 	resp, err := c.api.Search(ctx, &opensearchapi.SearchReq{
@@ -402,7 +438,20 @@ func (c *Client) CountActiveJobs(ctx context.Context, limiter model.JobLimiter, 
 		}
 		return 0, fmt.Errorf("count active jobs: %w", err)
 	}
-	return resp.Hits.Total.Value, nil
+	count := 0
+	for _, hit := range resp.Hits.Hits {
+		var job model.Job
+		if err := json.Unmarshal(hit.Source, &job); err != nil {
+			// An unreadable row must not block every start; counting it as
+			// inactive is the softer failure, and the document is still visible
+			// to `job status` through its own path.
+			continue
+		}
+		if c.jobActiveNow(&job, now) {
+			count++
+		}
+	}
+	return count, nil
 }
 
 // jobHeartbeatInterval is the configured pulse period, with the model default
@@ -417,18 +466,22 @@ func (c *Client) jobHeartbeatInterval() time.Duration {
 // FindActiveJobByKey is the idempotency guard: the same command from the same
 // directory must not start twice while the first run is still active. Terminal
 // jobs are ignored on purpose — a job that finished must not block a re-run.
+//
+// A record whose pulse stopped is not active either: without this check a
+// crashed worker's leftover row would answer `deduped` forever and the command
+// could never be started again.
 func (c *Client) FindActiveJobByKey(ctx context.Context, keyHash string) (*model.Job, error) {
 	if keyHash == "" {
 		return nil, contractErrorf("find active job: empty key hash")
 	}
+	now := time.Now().UTC()
+	// Newest first and a small page: a stale older row must not shadow a fresh
+	// newer one, and the caller only needs one live match.
 	body := map[string]interface{}{
-		"size": 1,
-		"sort": []map[string]interface{}{{"created_at": map[string]interface{}{"order": "asc"}}},
+		"size": 10,
+		"sort": []map[string]interface{}{{"created_at": map[string]interface{}{"order": "desc", "missing": "_last"}}},
 		"query": map[string]interface{}{
-			"bool": map[string]interface{}{"filter": []map[string]interface{}{
-				{"term": map[string]interface{}{"key_hash": keyHash}},
-				{"terms": map[string]interface{}{"state": []string{string(model.JobStarting), string(model.JobRunning)}}},
-			}},
+			"bool": map[string]interface{}{"filter": activeJobsScopeFilter("", "", keyHash)},
 		},
 	}
 	data, _ := json.Marshal(body)
@@ -442,17 +495,20 @@ func (c *Client) FindActiveJobByKey(ctx context.Context, keyHash string) (*model
 		}
 		return nil, fmt.Errorf("find active job: %w", err)
 	}
-	if len(resp.Hits.Hits) == 0 {
-		return nil, nil
+	for _, hit := range resp.Hits.Hits {
+		var job model.Job
+		if err := json.Unmarshal(hit.Source, &job); err != nil {
+			return nil, fmt.Errorf("find active job: decode hit: %w", err)
+		}
+		if job.ID == "" {
+			job.ID = hit.ID
+		}
+		if !c.jobActiveNow(&job, now) {
+			continue
+		}
+		return &job, nil
 	}
-	var job model.Job
-	if err := json.Unmarshal(resp.Hits.Hits[0].Source, &job); err != nil {
-		return nil, fmt.Errorf("find active job: decode hit: %w", err)
-	}
-	if job.ID == "" {
-		job.ID = resp.Hits.Hits[0].ID
-	}
-	return &job, nil
+	return nil, nil
 }
 
 // AppendJobLogChunk writes one live-output chunk. The document id is derived
@@ -573,11 +629,16 @@ func (c *Client) DeleteJobLogChunks(ctx context.Context, jobID string) (int, err
 	return resp.Deleted, nil
 }
 
-// JobLogIndicesBefore lists the daily log indices older than cutoff without
-// deleting anything. The date lives in the index name (YYYY.MM.DD), so the
-// decision needs no index metadata: a name that does not parse as a date is
-// left alone, never guessed at.
-func (c *Client) JobLogIndicesBefore(ctx context.Context, cutoff time.Time) ([]string, error) {
+// jobLogIndexJobIDCap bounds the distinct job ids one index check reads. A
+// bucket overflow means the index holds more jobs than were inspected, so its
+// safety cannot be proven and it must stay.
+const jobLogIndexJobIDCap = 500
+
+// jobLogIndicesByDayBefore lists the daily log indices older than cutoff by
+// name. The date lives in the index name (YYYY.MM.DD), so this needs no index
+// metadata: a name that does not parse as a date is left alone, never guessed
+// at.
+func (c *Client) jobLogIndicesByDayBefore(ctx context.Context, cutoff time.Time) ([]string, error) {
 	cutoff = cutoff.UTC()
 	resp, err := c.api.Indices.Settings.Get(ctx, &opensearchapi.SettingsGetReq{
 		Indices: []string{c.jobLogsIndexPattern()},
@@ -600,6 +661,104 @@ func (c *Client) JobLogIndicesBefore(ctx context.Context, cutoff time.Time) ([]s
 	return out, nil
 }
 
+// jobLogIndexJobIDs returns the distinct job ids whose chunks live in one log
+// index, plus whether the aggregation covered every one of them. A bucket
+// overflow means the caller cannot prove the index is safe.
+func (c *Client) jobLogIndexJobIDs(ctx context.Context, index string) (ids []string, complete bool, err error) {
+	body := map[string]interface{}{
+		"size": 0,
+		"aggs": map[string]interface{}{
+			"jobs": map[string]interface{}{
+				"terms": map[string]interface{}{"field": "job_id", "size": jobLogIndexJobIDCap},
+			},
+		},
+	}
+	data, _ := json.Marshal(body)
+	resp, err := c.api.Search(ctx, &opensearchapi.SearchReq{
+		Indices: []string{index},
+		Body:    bytes.NewReader(data),
+	})
+	if err != nil {
+		if isNotFound(err) {
+			// The index vanished under the sweep; there is nothing to protect.
+			return nil, true, nil
+		}
+		return nil, false, fmt.Errorf("list job ids of %s: %w", index, err)
+	}
+	var aggs map[string]struct {
+		SumOtherDocCount int `json:"sum_other_doc_count"`
+		Buckets          []struct {
+			Key string `json:"key"`
+		} `json:"buckets"`
+	}
+	if len(resp.Aggregations) > 0 {
+		if err := json.Unmarshal(resp.Aggregations, &aggs); err != nil {
+			return nil, false, fmt.Errorf("list job ids of %s: decode aggregations: %w", index, err)
+		}
+	}
+	terms := aggs["jobs"]
+	for _, b := range terms.Buckets {
+		ids = append(ids, b.Key)
+	}
+	return ids, terms.SumOtherDocCount == 0, nil
+}
+
+// logIndexDeletable reports whether every job represented in one log index has
+// a durable consolidated document. If any job is still active, or is terminal
+// without a final document, its chunks are the only copy of the output and the
+// index must stay.
+func (c *Client) logIndexDeletable(ctx context.Context, index string) (bool, error) {
+	ids, complete, err := c.jobLogIndexJobIDs(ctx, index)
+	if err != nil {
+		return false, err
+	}
+	if !complete {
+		return false, nil
+	}
+	for _, id := range ids {
+		job, err := c.GetJob(ctx, id)
+		if err != nil {
+			if errors.Is(err, ErrJobNotFound) {
+				// The record is already pruned; it can no longer be active, so the
+				// chunks are the leftover of a job whose terminal record is gone.
+				continue
+			}
+			return false, err
+		}
+		if model.ActiveJobState(job.State) || job.FinalDocHash == "" {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// splitSafeLogIndices runs the "chunks are not the only copy" check over the
+// dated indices. A failed check skips the index instead of aborting the sweep:
+// one unreadable job record must not make every later index undeletable.
+func (c *Client) splitSafeLogIndices(ctx context.Context, names []string) (safe, skipped []string) {
+	for _, name := range names {
+		ok, err := c.logIndexDeletable(ctx, name)
+		if err != nil || !ok {
+			skipped = append(skipped, name)
+			continue
+		}
+		safe = append(safe, name)
+	}
+	return safe, skipped
+}
+
+// JobLogIndicesBefore lists the daily log indices older than cutoff that a
+// sweep could remove, without deleting anything. An index is only listed when
+// every job in it is consolidated; the rest come back as skipped.
+func (c *Client) JobLogIndicesBefore(ctx context.Context, cutoff time.Time) (deletable, skipped []string, err error) {
+	names, err := c.jobLogIndicesByDayBefore(ctx, cutoff)
+	if err != nil {
+		return nil, nil, err
+	}
+	deletable, skipped = c.splitSafeLogIndices(ctx, names)
+	return deletable, skipped, nil
+}
+
 // jobLogIndexDay parses the day out of a log index name. The prefix carries a
 // dash and the suffix is the only date-shaped part, so an unrelated index that
 // happens to share the prefix is refused rather than retired.
@@ -615,28 +774,35 @@ func (c *Client) jobLogIndexDay(name string) (time.Time, bool) {
 	return day, true
 }
 
-// DeleteJobLogIndicesBefore deletes the daily log indices older than cutoff and
-// returns their names. A concurrent delete (404) is success: the goal is that
-// the indices are gone.
-func (c *Client) DeleteJobLogIndicesBefore(ctx context.Context, cutoff time.Time) ([]string, error) {
-	names, err := c.JobLogIndicesBefore(ctx, cutoff)
+// DeleteJobLogIndicesBefore deletes the daily log indices older than cutoff
+// whose chunks are not the only copy of some job's output, and returns the
+// deleted names plus the ones it left in place. An index with a job that is
+// still active, or terminal without a final document, is skipped: deleting it
+// would erase the only remaining output. A concurrent delete (404) is success:
+// the goal is that the indices are gone.
+func (c *Client) DeleteJobLogIndicesBefore(ctx context.Context, cutoff time.Time) (deleted, skipped []string, err error) {
+	names, err := c.jobLogIndicesByDayBefore(ctx, cutoff)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(names) == 0 {
-		return nil, nil
+		return nil, nil, nil
+	}
+	safe, skipped := c.splitSafeLogIndices(ctx, names)
+	if len(safe) == 0 {
+		return nil, skipped, nil
 	}
 	ignore := true
 	if _, err := c.api.Indices.Delete(ctx, opensearchapi.IndicesDeleteReq{
-		Indices: names,
+		Indices: safe,
 		Params:  opensearchapi.IndicesDeleteParams{IgnoreUnavailable: &ignore},
 	}); err != nil {
 		if isNotFound(err) {
-			return names, nil
+			return safe, skipped, nil
 		}
-		return nil, fmt.Errorf("delete job log indices: %w", err)
+		return nil, skipped, fmt.Errorf("delete job log indices: %w", err)
 	}
-	return names, nil
+	return safe, skipped, nil
 }
 
 // jobPruneBatch bounds one prune pass. GC is a maintenance command run

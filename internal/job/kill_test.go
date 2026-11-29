@@ -3,7 +3,10 @@
 package job
 
 import (
+	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -97,5 +100,79 @@ func TestTerminateRefusesUnverifiedProcess(t *testing.T) {
 	}
 	if !ProcessAlive(job.Pid) {
 		t.Fatal("the refused Terminate killed the process anyway")
+	}
+}
+
+// TestTerminateEscalatesToHardKill pins the escalation: a process that ignores
+// SIGTERM is still stopped after the grace, and the soft signal is never the
+// last word.
+func TestTerminateEscalatesToHardKill(t *testing.T) {
+	ready := filepath.Join(t.TempDir(), "trap-installed")
+	cmd := exec.Command("sh", "-c", `trap "" TERM; : > "$1"; while :; do :; done`, "sh", ready)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start the SIGTERM-ignoring process: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	// Wait for the trap to be installed, or the very first SIGTERM could land
+	// before the shell is ready to ignore it and the grace would never apply.
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the SIGTERM-ignoring process never signalled readiness")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	pid := cmd.Process.Pid
+	start, err := ProcessStartTime(pid)
+	if err != nil && !errors.Is(err, ErrProcessInfoUnsupported) {
+		t.Fatalf("ProcessStartTime: %v", err)
+	}
+	argv, err := ProcessCmdline(pid)
+	if err != nil && !errors.Is(err, ErrProcessInfoUnsupported) {
+		t.Fatalf("ProcessCmdline: %v", err)
+	}
+	// A platform without a process table records no start time or argv; the
+	// liveness signal is then the only guard, which VerifyProcess already
+	// tolerates.
+	job := &model.Job{Pid: pid, PidStartTime: start, CmdPrefix: argv}
+
+	grace := 300 * time.Millisecond
+	began := time.Now()
+	if err := Terminate(job, grace); err != nil {
+		t.Fatalf("Terminate: %v", err)
+	}
+	if elapsed := time.Since(began); elapsed < grace {
+		t.Errorf("Terminate returned after %s, before the %s grace: SIGTERM must get its chance first", elapsed, grace)
+	}
+	if ProcessAlive(pid) {
+		t.Fatal("the process survived the hard kill")
+	}
+}
+
+// TestProcessInfoDegradesWithoutProcfs pins the macOS/container path: with no
+// process table the readers return ErrProcessInfoUnsupported, so VerifyProcess
+// and RunWorker degrade instead of failing on a raw ENOENT.
+func TestProcessInfoDegradesWithoutProcfs(t *testing.T) {
+	old := procRoot
+	procRoot = t.TempDir() // an empty tree: no /proc/<pid>/stat there
+	t.Cleanup(func() { procRoot = old })
+
+	if _, err := ProcessStartTime(os.Getpid()); !errors.Is(err, ErrProcessInfoUnsupported) {
+		t.Fatalf("ProcessStartTime = %v, want ErrProcessInfoUnsupported", err)
+	}
+	if _, err := ProcessCmdline(os.Getpid()); !errors.Is(err, ErrProcessInfoUnsupported) {
+		t.Fatalf("ProcessCmdline = %v, want ErrProcessInfoUnsupported", err)
+	}
+	// The pid is alive; only the metadata is unavailable, and that is a
+	// degradation, not a refusal.
+	if err := VerifyProcess(&model.Job{Pid: os.Getpid()}); err != nil {
+		t.Fatalf("VerifyProcess on the degraded platform: %v", err)
 	}
 }

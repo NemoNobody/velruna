@@ -228,7 +228,7 @@ func VerifyProcess(j *model.Job) error {
 	if j.PidStartTime != 0 {
 		started, err := ProcessStartTime(j.Pid)
 		switch {
-		case err == ErrProcessInfoUnsupported:
+		case errors.Is(err, ErrProcessInfoUnsupported):
 			// No start time on this platform; the prefix check below is the
 			// remaining guard.
 		case err != nil:
@@ -239,7 +239,7 @@ func VerifyProcess(j *model.Job) error {
 	}
 	argv, err := ProcessCmdline(j.Pid)
 	if err != nil {
-		if err == ErrProcessInfoUnsupported {
+		if errors.Is(err, ErrProcessInfoUnsupported) {
 			return nil
 		}
 		return fmt.Errorf("cancel: read command line of pid %d: %w", j.Pid, err)
@@ -264,27 +264,48 @@ func VerifyProcess(j *model.Job) error {
 // carrying it is a wildcard for process matching.
 const redactionMarker = "velruna-redacted"
 
-// Terminate stops a verified process group: a polite signal first, then a hard
-// kill after the grace period. The second call is what removes children that
-// ignored SIGTERM.
+// terminateWaitLimit bounds the wait after a hard kill. A process that ignores
+// even SIGKILL must not hang the caller: report it instead of waiting forever.
+const terminateWaitLimit = 5 * time.Second
+
+// Terminate stops a verified process group: a polite signal first (where the
+// platform supports one), then a hard kill after the grace period. An error
+// from the soft signal must not abort the escalation — the command may simply
+// not handle it — so the hard kill always runs, and the caller only learns of
+// failure when the group is still alive after it.
 func Terminate(j *model.Job, grace time.Duration) error {
 	if err := VerifyProcess(j); err != nil {
 		return err
 	}
-	if err := SignalGroup(j.Pid, false); err != nil {
-		return fmt.Errorf("cancel: signal pid %d: %w", j.Pid, err)
-	}
-	deadline := time.Now().Add(grace)
-	for time.Now().Before(deadline) {
-		if !ProcessAlive(j.Pid) {
+	var softErr error
+	if gracefulStop() {
+		softErr = SignalGroup(j.Pid, false)
+		// Only a delivered signal earns the grace; a failed one goes straight to
+		// the hard kill.
+		if softErr == nil && processGoneWithin(j.Pid, grace) {
 			return nil
+		}
+	}
+	hardErr := SignalGroup(j.Pid, true)
+	if processGoneWithin(j.Pid, terminateWaitLimit) {
+		return nil
+	}
+	return fmt.Errorf("cancel: pid %d is still alive %s after a hard kill (soft: %v, hard: %v)",
+		j.Pid, terminateWaitLimit, softErr, hardErr)
+}
+
+// processGoneWithin polls a pid until it disappears or the bound expires.
+func processGoneWithin(pid int, limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	for {
+		if !ProcessAlive(pid) {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if err := SignalGroup(j.Pid, true); err != nil {
-		return fmt.Errorf("cancel: kill pid %d: %w", j.Pid, err)
-	}
-	return nil
 }
 
 // exitGrace is how long a command gets between SIGTERM and SIGKILL. It is kept
@@ -438,17 +459,22 @@ loop:
 
 	// Flush refuses to lose the held tail; consolidation then makes each
 	// closed segment durable in the docs index.
-	_ = streamer.Flush()
+	flushErr := streamer.Flush()
 	var (
-		finalHash  string
-		docHashes  []string
-		collectErr error
+		finalHash    string
+		docHashes    []string
+		collectErr   error
+		logTruncated bool
 	)
+	maxBytes := collectMaxBytes(cfg.JobLogSegmentBytes)
 	for _, segment := range streamer.ClosedSegments() {
-		hash, cerr := CollectSegment(keepCtx, c, spec.JobID, segment)
+		hash, truncated, cerr := CollectSegment(keepCtx, c, spec.JobID, segment, maxBytes)
 		if cerr != nil {
 			collectErr = cerr
 			continue
+		}
+		if truncated {
+			logTruncated = true
 		}
 		if hash == "" {
 			// An empty segment stores no document; there is no hash to report.
@@ -463,6 +489,14 @@ loop:
 	if collectErr != nil && errText == "" {
 		errText = "log consolidation: " + collectErr.Error()
 	}
+	// A flush error is already counted in StreamErrors; naming it in the record
+	// tells the reader why the tail may be short, not just that it was.
+	if flushErr != nil {
+		if errText != "" {
+			errText += "; "
+		}
+		errText += "log flush: " + flushErr.Error()
+	}
 	if _, err := c.FinishJob(keepCtx, spec.JobID, client.JobFinish{
 		State:        state,
 		ExitCode:     exitCode,
@@ -471,6 +505,8 @@ loop:
 		LogSegments:  stats.Segments,
 		LogBytes:     stats.Bytes,
 		DroppedChars: stats.Dropped,
+		StreamErrors: stats.Errors,
+		LogTruncated: logTruncated,
 		LogDocHashes: docHashes,
 		TimedOut:     timedOut,
 		At:           time.Now().UTC(),
@@ -506,6 +542,21 @@ func heartbeatInterval(cfg *config.Config) time.Duration {
 		return time.Duration(cfg.JobHeartbeatSeconds) * time.Second
 	}
 	return model.DefaultJobHeartbeatInterval
+}
+
+// collectMaxBytes is the storage budget for one consolidated segment. The
+// streamer closes a segment once it reaches JobLogSegmentBytes, so a smaller
+// budget would make the head+tail store drop the middle of a segment the
+// streamer captured in full. With rotation off there is one unbounded segment,
+// so the budget must be unlimited to keep the same promise.
+func collectMaxBytes(segmentBytes int64) int64 {
+	if segmentBytes <= 0 {
+		return 0
+	}
+	if segmentBytes < client.DefaultExecMaxBytes {
+		return client.DefaultExecMaxBytes
+	}
+	return segmentBytes
 }
 
 // classifyRun turns the wait outcome into the terminal state, the exit code and

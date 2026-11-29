@@ -114,9 +114,16 @@ func (s *Streamer) Write(p []byte) (int, error) {
 		}
 		if int64(len(p)) > remaining {
 			keep := safeRuneCut(p, int(remaining))
+			if keep <= 0 && len(s.pending) > 0 && !utf8.Valid(s.pending) {
+				// p opens with continuation bytes that finish a rune begun in an
+				// earlier Write. safeRuneCut backs off to a rune start and reports
+				// 0, dropping the whole Write; those leading continuations are
+				// still valid to take, and taking them keeps a budget that ends
+				// mid-rune from silently swallowing a later Write whole.
+				keep = leadingContinuationBytes(p, int(remaining))
+			}
 			if keep <= 0 {
-				// The budget ends inside a multi-byte rune; dropping the whole
-				// tail keeps a partial rune out of the store.
+				// The first rune alone exceeds the budget: nothing valid fits.
 				s.stats.Dropped += int64(utf8.RuneCount(p))
 				return n, nil
 			}
@@ -230,6 +237,11 @@ func (s *Streamer) redact(b []byte) string {
 
 // emit writes one chunk and rotates the segment when it fills up. Callers hold
 // s.mu.
+//
+// The counters advance only on a successful append: a chunk the store rejected
+// for good is missing from the log, so claiming its bytes and its chunk would
+// make log_bytes lie about output nobody can read. appendChunk has already
+// counted the failure in Errors.
 func (s *Streamer) emit(text string, rawLen int) {
 	if text == "" {
 		return
@@ -242,7 +254,9 @@ func (s *Streamer) emit(text string, rawLen int) {
 		Text:    text,
 		TS:      s.now(),
 	}
-	s.appendChunk(chunk)
+	if err := s.appendChunk(chunk); err != nil {
+		return
+	}
 	s.stats.Bytes += int64(rawLen)
 	s.stats.Chunks++
 	s.segSize += int64(rawLen)
@@ -251,10 +265,10 @@ func (s *Streamer) emit(text string, rawLen int) {
 	}
 }
 
-// appendChunk retries a bounded number of times, then records the failure. A
-// permanently failed chunk leaves a gap in seq; that is honest — the store was
-// told about it and Stats.Errors counts it.
-func (s *Streamer) appendChunk(chunk *model.JobLogChunk) {
+// appendChunk retries a bounded number of times, then records the failure and
+// returns it. A permanently failed chunk leaves a gap in seq; that is honest —
+// Errors counts it and the caller must not count its bytes as stored.
+func (s *Streamer) appendChunk(chunk *model.JobLogChunk) error {
 	timeout := s.opts.AppendTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -263,17 +277,19 @@ func (s *Streamer) appendChunk(chunk *model.JobLogChunk) {
 	if base == nil {
 		base = context.Background()
 	}
+	var lastErr error
 	for attempt := 0; ; attempt++ {
 		callCtx, cancel := context.WithTimeout(base, timeout)
 		err := s.opts.Sink.AppendJobLogChunk(callCtx, chunk)
 		cancel()
 		if err == nil {
-			return
+			return nil
 		}
+		lastErr = err
 		s.lastErr = err
 		s.stats.Errors++
 		if attempt >= streamAppendRetries {
-			return
+			return lastErr
 		}
 	}
 }
@@ -320,6 +336,21 @@ func safeRuneCut(b []byte, n int) int {
 	}
 	for n > 0 && !utf8.RuneStart(b[n]) {
 		n--
+	}
+	return n
+}
+
+// leadingContinuationBytes is the run of continuation bytes at the start of p,
+// capped at budget. Those bytes belong to a rune begun in an earlier Write, so
+// taking a prefix of them is safe: the buffer stays incomplete until the rest
+// arrives, and no rune that begins past the budget is touched.
+func leadingContinuationBytes(p []byte, budget int) int {
+	n := 0
+	for n < len(p) && !utf8.RuneStart(p[n]) {
+		n++
+	}
+	if n > budget {
+		n = budget
 	}
 	return n
 }

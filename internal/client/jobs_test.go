@@ -49,15 +49,19 @@ func (f *fakeJobs) handle(r recordedRequest) (int, string) {
 
 	switch {
 	case strings.HasSuffix(path, "/_search"):
-		active := 0
+		// Return the active documents as real hits: the liveness readers
+		// (CountActiveJobs, FindActiveJobByKey) decode sources and apply the
+		// freshness rule in Go, so a bare total would not exercise them.
+		var hits []string
 		for _, raw := range f.docs {
 			var job model.Job
 			_ = json.Unmarshal(raw, &job)
 			if model.ActiveJobState(job.State) {
-				active++
+				hits = append(hits, fmt.Sprintf(`{"_index":"velruna-jobs","_id":%q,"_source":%s}`, job.ID, string(raw)))
 			}
 		}
-		return http.StatusOK, fmt.Sprintf(`{"hits":{"total":{"value":%d,"relation":"eq"},"hits":[]}}`, active)
+		return http.StatusOK, fmt.Sprintf(`{"hits":{"total":{"value":%d,"relation":"eq"},"hits":[%s]}}`,
+			len(hits), strings.Join(hits, ","))
 
 	case strings.Contains(path, "/_create/"):
 		if f.readOnly {
@@ -329,6 +333,8 @@ func TestFinishJobRecordsLogCounters(t *testing.T) {
 		LogSegments:  2,
 		LogBytes:     12345,
 		DroppedChars: 7,
+		StreamErrors: 3,
+		LogTruncated: true,
 		LogDocHashes: hashes,
 		At:           time.Now().UTC(),
 	}); err != nil {
@@ -342,6 +348,10 @@ func TestFinishJobRecordsLogCounters(t *testing.T) {
 	if stored.LogSegments != 2 || stored.LogBytes != 12345 || stored.DroppedChars != 7 {
 		t.Errorf("counters = %d/%d/%d, want 2/12345/7",
 			stored.LogSegments, stored.LogBytes, stored.DroppedChars)
+	}
+	if stored.StreamErrors != 3 || !stored.LogTruncated {
+		t.Errorf("stream_errors/log_truncated = %d/%v, want 3/true (a reader must see lost chunks and a cut middle)",
+			stored.StreamErrors, stored.LogTruncated)
 	}
 	if strings.Join(stored.LogDocHashes, ",") != "doc-a,doc-b" {
 		t.Errorf("log_doc_hashes = %v, want [doc-a doc-b]", stored.LogDocHashes)
@@ -403,6 +413,11 @@ func TestDeleteJobLogIndicesBeforeDeletesOnlyOldDays(t *testing.T) {
 				"velruna-joblogs-2026.01.20-extra":{"settings":{}},
 				"other-index-2020.01.01":{"settings":{}}
 			}`
+		case r.Method == http.MethodPost && r.Path == "/velruna-joblogs-2026.11.01/_search":
+			// One consolidated job: its chunks are redundant.
+			return http.StatusOK, `{"hits":{"total":{"value":1},"hits":[]},"aggregations":{"jobs":{"sum_other_doc_count":0,"buckets":[{"key":"j-old","doc_count":3}]}}}`
+		case r.Method == http.MethodGet && r.Path == "/velruna-jobs/_doc/j-old":
+			return http.StatusOK, `{"_index":"velruna-jobs","_id":"j-old","found":true,"_source":{"job_id":"j-old","state":"done","final_doc_hash":"h1"}}`
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.Path, "/velruna-joblogs-"):
 			return http.StatusOK, `{"acknowledged":true}`
 		}
@@ -410,12 +425,15 @@ func TestDeleteJobLogIndicesBeforeDeletesOnlyOldDays(t *testing.T) {
 	})
 
 	cutoff := time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC)
-	names, err := c.DeleteJobLogIndicesBefore(context.Background(), cutoff)
+	deleted, skipped, err := c.DeleteJobLogIndicesBefore(context.Background(), cutoff)
 	if err != nil {
 		t.Fatalf("DeleteJobLogIndicesBefore: %v", err)
 	}
-	if strings.Join(names, ",") != "velruna-joblogs-2026.11.01" {
-		t.Fatalf("deleted indices = %v, want only the day older than the cutoff", names)
+	if strings.Join(deleted, ",") != "velruna-joblogs-2026.11.01" {
+		t.Fatalf("deleted indices = %v, want only the day older than the cutoff", deleted)
+	}
+	if len(skipped) != 0 {
+		t.Errorf("skipped = %v, want none (the only old index is consolidated)", skipped)
 	}
 	deletes := fake.requestsFor(http.MethodDelete, "/velruna-joblogs-2026.11.01")
 	if len(deletes) != 1 {
@@ -423,6 +441,40 @@ func TestDeleteJobLogIndicesBeforeDeletesOnlyOldDays(t *testing.T) {
 	}
 	if got := deletes[0].Query.Get("ignore_unavailable"); got != "true" {
 		t.Errorf("ignore_unavailable = %q, want true", got)
+	}
+}
+
+// TestDeleteJobLogIndicesBeforeKeepsUnconsolidated pins the blocker: an index
+// holding chunks of a job with no final document is the only copy of that
+// output and must survive the sweep.
+func TestDeleteJobLogIndicesBeforeKeepsUnconsolidated(t *testing.T) {
+	c, fake := newFakeClient(t, func(r recordedRequest) (int, string) {
+		switch {
+		case r.Method == http.MethodGet && r.Path == "/velruna-joblogs-*/_settings":
+			return http.StatusOK, `{"velruna-joblogs-2026.11.01":{"settings":{}}}`
+		case r.Method == http.MethodPost && r.Path == "/velruna-joblogs-2026.11.01/_search":
+			return http.StatusOK, `{"hits":{"total":{"value":2},"hits":[]},"aggregations":{"jobs":{"sum_other_doc_count":0,"buckets":[{"key":"j-ok","doc_count":2},{"key":"j-bad","doc_count":1}]}}}`
+		case r.Method == http.MethodGet && r.Path == "/velruna-jobs/_doc/j-ok":
+			return http.StatusOK, `{"_index":"velruna-jobs","_id":"j-ok","found":true,"_source":{"job_id":"j-ok","state":"done","final_doc_hash":"h1"}}`
+		case r.Method == http.MethodGet && r.Path == "/velruna-jobs/_doc/j-bad":
+			return http.StatusOK, `{"_index":"velruna-jobs","_id":"j-bad","found":true,"_source":{"job_id":"j-bad","state":"failed"}}`
+		}
+		return http.StatusInternalServerError, `{"error":"unexpected request: ` + r.Method + ` ` + r.Path + `"}`
+	})
+
+	cutoff := time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC)
+	deleted, skipped, err := c.DeleteJobLogIndicesBefore(context.Background(), cutoff)
+	if err != nil {
+		t.Fatalf("DeleteJobLogIndicesBefore: %v", err)
+	}
+	if len(deleted) != 0 {
+		t.Errorf("deleted = %v, want none: the index holds an unconsolidated job", deleted)
+	}
+	if strings.Join(skipped, ",") != "velruna-joblogs-2026.11.01" {
+		t.Errorf("skipped = %v, want the index with j-bad", skipped)
+	}
+	if len(fake.requestsFor(http.MethodDelete, "/velruna-joblogs-")) != 0 {
+		t.Error("the sweep deleted an index it could not prove redundant")
 	}
 }
 
@@ -543,6 +595,7 @@ func TestPruneTerminalJobsRefusesZeroCutoff(t *testing.T) {
 func TestCountActiveJobs(t *testing.T) {
 	active := startingJob("j1", "k1")
 	active.State = model.JobRunning
+	active.HeartbeatAt = time.Now().UTC()
 	done := startingJob("j2", "k2")
 	done.State = model.JobDone
 	start := startingJob("j3", "k3")
@@ -559,25 +612,68 @@ func TestCountActiveJobs(t *testing.T) {
 	}
 }
 
-// TestCountActiveJobsIgnoresStaleSlots pins the freshness filter: a crashed
-// host must not block every future start for the whole retention window, so
-// the count query asks for a fresh pulse (or a young starting row) instead of
-// every active-looking state.
+// TestCountActiveJobsIgnoresStaleSlots pins the freshness rule: a crashed
+// host must not block every future start for the whole retention window, while
+// a document that declares a slower pulse is still counted at its own cadence.
 func TestCountActiveJobsIgnoresStaleSlots(t *testing.T) {
-	store := newFakeJobs()
-	c, fake := newFakeClient(t, func(r recordedRequest) (int, string) { return store.handle(r) })
+	now := time.Now().UTC()
 
-	if _, err := c.CountActiveJobs(context.Background(), "", ""); err != nil {
+	fresh := startingJob("fresh", "k1")
+	fresh.State = model.JobRunning
+	fresh.HeartbeatAt = now
+
+	stale := startingJob("stale", "k2")
+	stale.State = model.JobRunning
+	stale.HeartbeatAt = now.Add(-2 * time.Minute)
+
+	slow := startingJob("slow", "k3")
+	slow.State = model.JobRunning
+	slow.HeartbeatInterval = 60 // 6*60s grace: still fresh at 2m
+	slow.HeartbeatAt = now.Add(-2 * time.Minute)
+
+	old := startingJob("old-start", "k4")
+	old.CreatedAt = now.Add(-2 * time.Minute) // starting past the 60s grace
+
+	store := newFakeJobs(fresh, stale, slow, old)
+	c := newJobsTestClient(t, store)
+
+	n, err := c.CountActiveJobs(context.Background(), "", "")
+	if err != nil {
 		t.Fatalf("CountActiveJobs: %v", err)
 	}
-	reqs := fake.requestsFor(http.MethodPost, "/velruna-jobs/_search")
-	if len(reqs) != 1 {
-		t.Fatalf("count requests = %d, want 1", len(reqs))
+	if n != 2 {
+		t.Errorf("active = %d, want 2 (fresh + slow-cadence; a stale pulse and an old starting row hold no slot)", n)
 	}
-	body := reqs[0].Body
-	for _, want := range []string{"heartbeat_at", "created_at", "minimum_should_match"} {
-		if !strings.Contains(body, want) {
-			t.Errorf("count body lacks %q, so stale records would hold slots: %s", want, body)
-		}
+}
+
+// TestFindActiveJobByKeyUsesFreshness pins the idempotency fix: a stale active
+// record must not answer dedupe forever, while a fresh one still does.
+func TestFindActiveJobByKeyUsesFreshness(t *testing.T) {
+	now := time.Now().UTC()
+
+	stale := startingJob("stale", "kh")
+	stale.State = model.JobRunning
+	stale.HeartbeatAt = now.Add(-2 * time.Minute)
+	c := newJobsTestClient(t, newFakeJobs(stale))
+
+	got, err := c.FindActiveJobByKey(context.Background(), "kh")
+	if err != nil {
+		t.Fatalf("FindActiveJobByKey(stale): %v", err)
+	}
+	if got != nil {
+		t.Fatalf("a stale record answered dedupe: %+v", got)
+	}
+
+	fresh := startingJob("fresh", "kh")
+	fresh.State = model.JobRunning
+	fresh.HeartbeatAt = now
+	c = newJobsTestClient(t, newFakeJobs(fresh))
+
+	got, err = c.FindActiveJobByKey(context.Background(), "kh")
+	if err != nil {
+		t.Fatalf("FindActiveJobByKey(fresh): %v", err)
+	}
+	if got == nil || got.ID != "fresh" {
+		t.Fatalf("fresh record = %+v, want fresh", got)
 	}
 }

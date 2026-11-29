@@ -486,6 +486,8 @@ type jobStatusView struct {
 	LogSegments     int      `json:"log_segments,omitempty"`
 	LogBytes        int64    `json:"log_bytes,omitempty"`
 	DroppedChars    int64    `json:"dropped_chars,omitempty"`
+	StreamErrors    int      `json:"stream_errors,omitempty"`
+	LogTruncated    bool     `json:"log_truncated,omitempty"`
 	CancelRequested bool     `json:"cancel_requested,omitempty"`
 	TimedOut        bool     `json:"timed_out,omitempty"`
 }
@@ -514,6 +516,8 @@ func jobStatusViewOf(j *model.Job, now time.Time) jobStatusView {
 		LogSegments:     j.LogSegments,
 		LogBytes:        j.LogBytes,
 		DroppedChars:    j.DroppedChars,
+		StreamErrors:    j.StreamErrors,
+		LogTruncated:    j.LogTruncated,
 		CancelRequested: j.CancelRequested,
 		TimedOut:        j.TimedOut,
 	}
@@ -1063,10 +1067,11 @@ process; a mismatched pid or command line is refused and nothing is killed.`,
 }
 
 // jobGCCmd removes what is safe to remove: terminal job records past their
-// retention and old log-chunk indices. The two rules that keep GC harmless
-// live in internal/job.Sweep and the store methods it calls — active and stale
-// records are never candidates, and chunks are only dropped once the
-// consolidated document exists (that half is the worker's job on finish).
+// retention and old log-chunk indices. The rules that keep GC harmless live in
+// internal/job.Sweep and the store methods it calls — active and stale records
+// are never candidates, and a log index is only dropped when every job in it
+// has a consolidated document (an index holding an unfinished or unconsolidated
+// job's chunks is the only copy of that output, so it is skipped).
 func jobGCCmd() *cobra.Command {
 	var dryRun bool
 	cmd := &cobra.Command{
@@ -1076,9 +1081,10 @@ func jobGCCmd() *cobra.Command {
 chunk indices older than job_log_keep_days.
 
 Only terminal jobs (done, failed, cancelled) are ever removed: a running or
-stale record is the journal of work in flight, not garbage. The consolidated
-output lives in the docs index, so removing the job record does not take the
-result with it. Zero for either retention knob disables that half.`,
+stale record is the journal of work in flight, not garbage. A log index is
+skipped while it still holds chunks of an active job, or of a terminal job with
+no consolidated document: those chunks are the only copy of that output. Zero
+for either retention knob disables that half.`,
 		Args: cobra.NoArgs,
 		Run: func(cmd *cobra.Command, args []string) {
 			cfg, err := config.LoadConfig()
@@ -1103,6 +1109,13 @@ result with it. Zero for either retention knob disables that half.`,
 			}
 			for _, name := range report.LogIndices {
 				fmt.Printf("  index %s\n", name)
+			}
+			if len(report.LogIndicesSkipped) > 0 {
+				fmt.Printf("kept %d log index(es): their chunks are the only copy of an unfinished or unconsolidated job's output\n",
+					len(report.LogIndicesSkipped))
+				for _, name := range report.LogIndicesSkipped {
+					fmt.Printf("  kept %s\n", name)
+				}
 			}
 		},
 	}
@@ -1220,6 +1233,13 @@ func writeJobStatuses(w io.Writer, views []jobStatusView) error {
 		if v.DroppedChars > 0 {
 			b.WriteString("dropped_chars: " + strconv.FormatInt(v.DroppedChars, 10) +
 				" (the log hit its size cap)\n")
+		}
+		if v.StreamErrors > 0 {
+			b.WriteString("stream_errors: " + strconv.Itoa(v.StreamErrors) +
+				" (live chunks the store rejected; the log has gaps)\n")
+		}
+		if v.LogTruncated {
+			b.WriteString("log_truncated: true (consolidation kept the head and tail, dropped the middle)\n")
 		}
 		if v.CancelRequested {
 			b.WriteString("cancel_requested: true\n")

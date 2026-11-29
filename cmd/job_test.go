@@ -160,6 +160,11 @@ func (f *fakeJobAPI) FinishJob(ctx context.Context, id string, fin client.JobFin
 	j.ExitCode = fin.ExitCode
 	j.Error = fin.Error
 	j.FinalDocHash = fin.FinalDocHash
+	j.LogSegments = fin.LogSegments
+	j.LogBytes = fin.LogBytes
+	j.DroppedChars = fin.DroppedChars
+	j.StreamErrors = fin.StreamErrors
+	j.LogTruncated = fin.LogTruncated
 	j.FinishedAt = &fin.At
 	cp := *j
 	f.lastFinish = &fin
@@ -399,6 +404,35 @@ func TestJobStatusViewLost(t *testing.T) {
 	}
 	if !strings.Contains(rendered, "pulse not refreshed for 2m0s") {
 		t.Errorf("render lacks the pulse age:\n%s", rendered)
+	}
+}
+
+// TestJobStatusViewSurfacesLogFailures pins that a reader learns the log has
+// gaps and was cut, not just how many bytes were stored.
+func TestJobStatusViewSurfacesLogFailures(t *testing.T) {
+	now := time.Now().UTC()
+	j := &model.Job{
+		ID:           "j1",
+		State:        model.JobDone,
+		LogBytes:     4096,
+		StreamErrors: 2,
+		LogTruncated: true,
+	}
+	v := jobStatusViewOf(j, now)
+	if v.StreamErrors != 2 || !v.LogTruncated {
+		t.Fatalf("view = %+v, want stream_errors=2 and log_truncated", v)
+	}
+
+	var buf bytes.Buffer
+	if err := writeJobStatuses(&buf, []jobStatusView{v}); err != nil {
+		t.Fatal(err)
+	}
+	rendered := buf.String()
+	if !strings.Contains(rendered, "stream_errors: 2") {
+		t.Errorf("render lacks the stream-error count:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "log_truncated: true") {
+		t.Errorf("render lacks the truncation warning:\n%s", rendered)
 	}
 }
 

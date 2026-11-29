@@ -24,6 +24,7 @@ var errSweepTest = errors.New("sweep test error")
 type fakeGCStore struct {
 	jobs    []string
 	indices []string
+	skipped []string
 
 	pruneErr error
 	indexErr error
@@ -47,22 +48,22 @@ func (f *fakeGCStore) PruneTerminalJobs(_ context.Context, olderThan time.Time, 
 	return f.jobs, nil
 }
 
-func (f *fakeGCStore) DeleteJobLogIndicesBefore(_ context.Context, cutoff time.Time) ([]string, error) {
+func (f *fakeGCStore) DeleteJobLogIndicesBefore(_ context.Context, cutoff time.Time) ([]string, []string, error) {
 	f.deleteCalls++
 	f.indexCutoff = cutoff
 	if f.indexErr != nil {
-		return nil, f.indexErr
+		return nil, nil, f.indexErr
 	}
-	return f.indices, nil
+	return f.indices, f.skipped, nil
 }
 
-func (f *fakeGCStore) JobLogIndicesBefore(_ context.Context, cutoff time.Time) ([]string, error) {
+func (f *fakeGCStore) JobLogIndicesBefore(_ context.Context, cutoff time.Time) ([]string, []string, error) {
 	f.listCalls++
 	f.indexCutoff = cutoff
 	if f.indexErr != nil {
-		return nil, f.indexErr
+		return nil, nil, f.indexErr
 	}
-	return f.indices, nil
+	return f.indices, f.skipped, nil
 }
 
 // plainGCStore has no list-only capability: the dry-run index branch must skip
@@ -75,13 +76,13 @@ func (f *plainGCStore) PruneTerminalJobs(context.Context, time.Time, bool) ([]st
 	return nil, nil
 }
 
-func (f *plainGCStore) DeleteJobLogIndicesBefore(context.Context, time.Time) ([]string, error) {
+func (f *plainGCStore) DeleteJobLogIndicesBefore(context.Context, time.Time) ([]string, []string, error) {
 	f.deleteCalls++
-	return nil, nil
+	return nil, nil, nil
 }
 
 func TestSweepUsesBothThresholds(t *testing.T) {
-	store := &fakeGCStore{jobs: []string{"j1"}, indices: []string{"velruna-joblogs-2026.11.01"}}
+	store := &fakeGCStore{jobs: []string{"j1"}, indices: []string{"velruna-joblogs-2026.11.01"}, skipped: []string{"velruna-joblogs-2026.10.30"}}
 	cfg := &config.Config{JobKeepDays: 7, JobLogKeepDays: 3}
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 
@@ -106,6 +107,9 @@ func TestSweepUsesBothThresholds(t *testing.T) {
 	}
 	if len(report.Jobs) != 1 || len(report.LogIndices) != 1 || report.DryRun {
 		t.Errorf("report = %+v, want both lists and DryRun=false", report)
+	}
+	if len(report.LogIndicesSkipped) != 1 || report.LogIndicesSkipped[0] != "velruna-joblogs-2026.10.30" {
+		t.Errorf("skipped = %v, want the unfenced index the store refused to delete", report.LogIndicesSkipped)
 	}
 }
 
@@ -154,7 +158,7 @@ func TestSweepJobCleanupIndependentOfLogCleanup(t *testing.T) {
 }
 
 func TestSweepDryRunListsWithoutDeleting(t *testing.T) {
-	store := &fakeGCStore{jobs: []string{"j1"}, indices: []string{"velruna-joblogs-2026.11.01"}}
+	store := &fakeGCStore{jobs: []string{"j1"}, indices: []string{"velruna-joblogs-2026.11.01"}, skipped: []string{"velruna-joblogs-2026.10.30"}}
 	cfg := &config.Config{JobKeepDays: 7, JobLogKeepDays: 3}
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 
@@ -173,6 +177,9 @@ func TestSweepDryRunListsWithoutDeleting(t *testing.T) {
 	}
 	if !report.DryRun || len(report.Jobs) != 1 || len(report.LogIndices) != 1 {
 		t.Errorf("report = %+v, want the plan with DryRun=true", report)
+	}
+	if len(report.LogIndicesSkipped) != 1 {
+		t.Errorf("dry run must report the indices it would keep: %v", report.LogIndicesSkipped)
 	}
 }
 
