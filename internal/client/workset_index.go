@@ -36,7 +36,11 @@ const (
 	// (see ensureWorksetSchemaVersion).
 	worksetsSchemaKey        = "velruna_worksets_schema"
 	worksetsHistorySchemaKey = "velruna_worksets_history_schema"
-	worksetSchemaVersion     = 1
+	// worksetSchemaVersion is the document schema this binary reads and writes.
+	// v2 adds nesting (kind/workset_id), cursor TTL and the hardening fields;
+	// the change is additive, so a v1 document keeps reading without a
+	// migration and the index _meta marker is reconciled with a _meta-only PUT.
+	worksetSchemaVersion = 2
 
 	// worksetListSizeCap bounds a project listing. Worksets are few (a fleet
 	// coordinates on a handful), so this is a runaway guard, not paging.
@@ -106,8 +110,11 @@ func buildWorksetsProperties() map[string]interface{} {
 		"created_by": map[string]interface{}{"type": "keyword"},
 		"updated_by": map[string]interface{}{"type": "keyword"},
 		"version":    map[string]interface{}{"type": "long"},
-		"entries":    map[string]interface{}{"type": "object", "enabled": false},
-		"cursors":    map[string]interface{}{"type": "object", "enabled": false},
+		// schema_v is the document-level marker written by v2; new nested and
+		// hardening fields live inside the stored-only objects (entries/cursors).
+		"schema_v": map[string]interface{}{"type": "integer"},
+		"entries":  map[string]interface{}{"type": "object", "enabled": false},
+		"cursors":  map[string]interface{}{"type": "object", "enabled": false},
 	}
 }
 
@@ -159,36 +166,76 @@ func (c *Client) EnsureWorksetIndexes(ctx context.Context) error {
 
 // ensureWorksetSchemaVersion mirrors ensureSchemaVersion for the worksets
 // document index: a marker newer than this binary understands is refused by
-// name, an older or absent marker is adoptable (either the store predates the
-// marker or the change is additive). A check that cannot read the mapping is
-// not a verdict: it leaves the store usable and the gate open, exactly like the
-// fact check.
+// name, an older marker is reconciled with an additive _meta-only mapping PUT,
+// and a check that cannot read the mapping is not a verdict (it leaves the v1
+// store usable and remembers that v2 is unavailable).
 func (c *Client) ensureWorksetSchemaVersion(ctx context.Context) error {
+	_, err := c.reconcileWorksetSchema(ctx)
+	return err
+}
+
+// RequireWorksetV2 reports whether the store can take the schema v2 fields. It
+// is the fail-closed gate for commands whose payload only v2 understands
+// (nested workset references, next/leases, priority, failed). A refused
+// _mapping PUT is remembered and surfaced with what to fix; v1 commands never
+// call this and keep working against the same store.
+func (c *Client) RequireWorksetV2(ctx context.Context) error {
+	ready, err := c.reconcileWorksetSchema(ctx)
+	if err != nil {
+		return err
+	}
+	if ready {
+		return nil
+	}
+	gate := infraGate("worksets-schema|" + c.storeKey() + "|" + c.worksetsIndex())
+	gate.mu.Lock()
+	decided := gate.done
+	gate.mu.Unlock()
+	if !decided {
+		return fmt.Errorf("%w: the worksets store at %s did not answer the schema check "+
+			"(unreachable or unparsable mapping): check opensearch_url and the network, then retry; "+
+			"v2 commands fail closed meanwhile, v1 commands keep working", ErrWorksetV2, c.endpointLabel())
+	}
+	return fmt.Errorf("%w: the worksets store at %s cannot take schema v2: the schema marker could not be confirmed "+
+		"or written; grant mapping write on %s (indices:admin/mappings:write) or check the role; "+
+		"v1 commands keep working without the v2 fields", ErrWorksetV2, c.endpointLabel(), c.worksetsIndex())
+}
+
+// reconcileWorksetSchema performs the version check and, when the stored marker
+// is older, reconciles it with a PUT whose body carries ONLY _meta. Adding
+// mapping fields here would make a v1 index drift on a read path; the new
+// fields live in _source, so the marker is the whole reconciliation.
+//
+// The returned bool is "v2 writes are safe". A newer marker is an error for
+// every caller; an unreadable or refused marker is not an error (v1 must keep
+// working) but marks the gate unreadable, which RequireWorksetV2 treats as a
+// fail-closed v2 refusal.
+func (c *Client) reconcileWorksetSchema(ctx context.Context) (bool, error) {
 	gate := infraGate("worksets-schema|" + c.storeKey() + "|" + c.worksetsIndex())
 	gate.mu.Lock()
 	defer gate.mu.Unlock()
 	if gate.done {
-		return nil
+		return !gate.unreadable, nil
 	}
 
 	status, body, err := c.doSavedObjectRequest(ctx, http.MethodGet,
 		"/"+c.worksetsIndex()+"/_mapping", nil)
 	if err != nil {
-		return nil // unreachable store: not a schema verdict, retry next call
+		return false, nil // unreachable store: not a schema verdict, retry next call
 	}
 	switch status {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		// No worksets index yet: adoptable, it is created with this schema.
+		// No worksets index yet: it is created with this schema, so v2 is safe.
 		gate.done = true
-		return nil
+		return true, nil
 	case http.StatusForbidden, http.StatusUnauthorized:
 		// The role may write but not read mappings. Cache the answer so every
-		// command does not pay a refused GET; the verdict is unknown.
+		// command does not pay a refused GET; v1 works, v2 fails closed.
 		gate.done, gate.unreadable = true, true
-		return nil
+		return false, nil
 	default:
-		return nil
+		return false, nil
 	}
 
 	var res map[string]struct {
@@ -197,7 +244,8 @@ func (c *Client) ensureWorksetSchemaVersion(ctx context.Context) error {
 		} `json:"mappings"`
 	}
 	if uerr := json.Unmarshal([]byte(body), &res); uerr != nil {
-		return nil // an unparsable mapping is not a version verdict
+		// An unparsable mapping is not a version verdict: retry next call.
+		return false, nil
 	}
 	found := 0
 	for _, idx := range res {
@@ -207,18 +255,38 @@ func (c *Client) ensureWorksetSchemaVersion(ctx context.Context) error {
 		}
 		var v int
 		if uerr := json.Unmarshal(raw, &v); uerr != nil {
-			return nil // a non-integer marker is unknown, not "unversioned"
+			gate.done, gate.unreadable = true, true
+			return false, nil
 		}
 		if v > found {
 			found = v
 		}
 	}
 	if found > worksetSchemaVersion {
-		return contractErrorf("the worksets store at %s was written by a newer velruna (schema %d, this binary "+
+		return false, contractErrorf("the worksets store at %s was written by a newer velruna (schema %d, this binary "+
 			"understands %d): upgrade the binary before using this store", c.endpointLabel(), found, worksetSchemaVersion)
 	}
-	gate.done = true
-	return nil
+	if found < worksetSchemaVersion {
+		// Adoptive reconcile: only _meta, never a field. An absent marker is the
+		// same case as an older one.
+		putBody, _ := json.Marshal(map[string]interface{}{
+			"_meta": map[string]interface{}{worksetsSchemaKey: worksetSchemaVersion},
+		})
+		pstatus, _, perr := c.doSavedObjectRequest(ctx, http.MethodPut,
+			"/"+c.worksetsIndex()+"/_mapping", putBody)
+		if perr != nil {
+			return false, nil // transient: retry next call, do not cache a refusal
+		}
+		if pstatus < 200 || pstatus > 299 {
+			// A refused or failed marker write is remembered: v1 keeps working,
+			// v2 commands fail closed instead of writing fields the index
+			// marker does not acknowledge.
+			gate.done, gate.unreadable = true, true
+			return false, nil
+		}
+	}
+	gate.done, gate.unreadable = true, false
+	return true, nil
 }
 
 // ensureWorksetHistoryIndex prepares one workset journal index. Journal appends

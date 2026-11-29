@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -229,7 +230,12 @@ func TestFinishJobCancelWins(t *testing.T) {
 	c := newJobsTestClient(t, store)
 
 	exit := 0
-	got, err := c.FinishJob(context.Background(), "j1", model.JobDone, &exit, "", "doc1", false, time.Now().UTC())
+	got, err := c.FinishJob(context.Background(), "j1", JobFinish{
+		State:        model.JobDone,
+		ExitCode:     &exit,
+		FinalDocHash: "doc1",
+		At:           time.Now().UTC(),
+	})
 	if err != nil {
 		t.Fatalf("FinishJob: %v", err)
 	}
@@ -245,7 +251,12 @@ func TestFinishJobIsIdempotent(t *testing.T) {
 	c := newJobsTestClient(t, store)
 
 	exit := 3
-	got, err := c.FinishJob(context.Background(), "j1", model.JobFailed, &exit, "late", "", false, time.Now().UTC())
+	got, err := c.FinishJob(context.Background(), "j1", JobFinish{
+		State:    model.JobFailed,
+		ExitCode: &exit,
+		Error:    "late",
+		At:       time.Now().UTC(),
+	})
 	if err != nil {
 		t.Fatalf("FinishJob on terminal job: %v", err)
 	}
@@ -300,6 +311,235 @@ func TestAppendJobLogChunkIsIdempotent(t *testing.T) {
 	}
 }
 
+// TestFinishJobRecordsLogCounters pins that what the streamer knows lands in
+// the job document: a reader must learn how much output it did not get without
+// re-reading the log indices.
+func TestFinishJobRecordsLogCounters(t *testing.T) {
+	job := startingJob("j1", "k1")
+	job.State = model.JobRunning
+	store := newFakeJobs(job)
+	c := newJobsTestClient(t, store)
+
+	exit := 0
+	hashes := []string{"doc-a", "doc-b"}
+	if _, err := c.FinishJob(context.Background(), "j1", JobFinish{
+		State:        model.JobDone,
+		ExitCode:     &exit,
+		FinalDocHash: "doc-b",
+		LogSegments:  2,
+		LogBytes:     12345,
+		DroppedChars: 7,
+		LogDocHashes: hashes,
+		At:           time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("FinishJob: %v", err)
+	}
+
+	stored, err := c.GetJob(context.Background(), "j1")
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	if stored.LogSegments != 2 || stored.LogBytes != 12345 || stored.DroppedChars != 7 {
+		t.Errorf("counters = %d/%d/%d, want 2/12345/7",
+			stored.LogSegments, stored.LogBytes, stored.DroppedChars)
+	}
+	if strings.Join(stored.LogDocHashes, ",") != "doc-a,doc-b" {
+		t.Errorf("log_doc_hashes = %v, want [doc-a doc-b]", stored.LogDocHashes)
+	}
+	if stored.FinalDocHash != "doc-b" {
+		t.Errorf("final_doc_hash = %q, want doc-b", stored.FinalDocHash)
+	}
+}
+
+func TestDeleteJobLogChunksUsesDeleteByQuery(t *testing.T) {
+	c, fake := newFakeClient(t, func(r recordedRequest) (int, string) {
+		if r.Method == http.MethodPost && r.Path == "/velruna-joblogs-*/_delete_by_query" {
+			return http.StatusOK, `{"deleted":4,"failures":[]}`
+		}
+		return http.StatusInternalServerError, `{"error":"unexpected request: ` + r.Method + ` ` + r.Path + `"}`
+	})
+
+	n, err := c.DeleteJobLogChunks(context.Background(), "j1")
+	if err != nil {
+		t.Fatalf("DeleteJobLogChunks: %v", err)
+	}
+	if n != 4 {
+		t.Errorf("deleted = %d, want 4", n)
+	}
+	reqs := fake.requestsFor(http.MethodPost, "/velruna-joblogs-*/_delete_by_query")
+	if len(reqs) != 1 {
+		t.Fatalf("delete-by-query requests = %d, want 1", len(reqs))
+	}
+	if got := reqs[0].Query.Get("refresh"); got != "true" {
+		t.Errorf("refresh = %q, want true", got)
+	}
+	if !strings.Contains(reqs[0].Body, `"job_id":"j1"`) {
+		t.Errorf("body does not scope the delete to the job: %s", reqs[0].Body)
+	}
+}
+
+func TestDeleteJobLogChunksMissingIndicesIsZero(t *testing.T) {
+	c, _ := newFakeClient(t, func(r recordedRequest) (int, string) {
+		return http.StatusNotFound, `{"status":404,"error":{"type":"index_not_found_exception","reason":"no such index"}}`
+	})
+
+	n, err := c.DeleteJobLogChunks(context.Background(), "j1")
+	if err != nil {
+		t.Fatalf("a missing log index must be zero chunks, got error: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("deleted = %d, want 0", n)
+	}
+}
+
+func TestDeleteJobLogIndicesBeforeDeletesOnlyOldDays(t *testing.T) {
+	c, fake := newFakeClient(t, func(r recordedRequest) (int, string) {
+		switch {
+		case r.Method == http.MethodGet && r.Path == "/velruna-joblogs-*/_settings":
+			return http.StatusOK, `{
+				"velruna-joblogs-2026.11.01":{"settings":{}},
+				"velruna-joblogs-2026.11.05":{"settings":{}},
+				"velruna-joblogs-not-a-day":{"settings":{}},
+				"velruna-joblogs-2026.01.20-extra":{"settings":{}},
+				"other-index-2020.01.01":{"settings":{}}
+			}`
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.Path, "/velruna-joblogs-"):
+			return http.StatusOK, `{"acknowledged":true}`
+		}
+		return http.StatusInternalServerError, `{"error":"unexpected request: ` + r.Method + ` ` + r.Path + `"}`
+	})
+
+	cutoff := time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC)
+	names, err := c.DeleteJobLogIndicesBefore(context.Background(), cutoff)
+	if err != nil {
+		t.Fatalf("DeleteJobLogIndicesBefore: %v", err)
+	}
+	if strings.Join(names, ",") != "velruna-joblogs-2026.11.01" {
+		t.Fatalf("deleted indices = %v, want only the day older than the cutoff", names)
+	}
+	deletes := fake.requestsFor(http.MethodDelete, "/velruna-joblogs-2026.11.01")
+	if len(deletes) != 1 {
+		t.Fatalf("delete requests = %d, want 1", len(deletes))
+	}
+	if got := deletes[0].Query.Get("ignore_unavailable"); got != "true" {
+		t.Errorf("ignore_unavailable = %q, want true", got)
+	}
+}
+
+// pruneHits deliberately includes records the query should have filtered out
+// (running, starting, recent): the state whitelist and the cutoff must hold in
+// code even if the store returns them.
+const pruneHits = `{"hits":{"total":{"value":6},"hits":[
+	{"_index":"velruna-jobs","_id":"old-done","_seq_no":1,"_primary_term":1,"_source":{"job_id":"old-done","state":"done","finished_at":"2026-11-01T00:00:00Z"}},
+	{"_index":"velruna-jobs","_id":"old-failed","_seq_no":2,"_primary_term":1,"_source":{"job_id":"old-failed","state":"failed","finished_at":"2026-11-02T00:00:00Z"}},
+	{"_index":"velruna-jobs","_id":"old-cancelled","_seq_no":3,"_primary_term":1,"_source":{"job_id":"old-cancelled","state":"cancelled","finished_at":"2026-11-01T12:00:00Z"}},
+	{"_index":"velruna-jobs","_id":"old-running","_seq_no":4,"_primary_term":1,"_source":{"job_id":"old-running","state":"running","finished_at":"2026-11-01T00:00:00Z"}},
+	{"_index":"velruna-jobs","_id":"old-starting","_seq_no":5,"_primary_term":1,"_source":{"job_id":"old-starting","state":"starting"}},
+	{"_index":"velruna-jobs","_id":"recent-done","_seq_no":6,"_primary_term":1,"_source":{"job_id":"recent-done","state":"done","finished_at":"2026-11-04T12:00:00Z"}}
+]}}`
+
+func pruneResponder(conflict map[string]bool) func(recordedRequest) (int, string) {
+	return func(r recordedRequest) (int, string) {
+		switch {
+		case r.Method == http.MethodPost && r.Path == "/velruna-jobs/_search":
+			return http.StatusOK, pruneHits
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.Path, "/velruna-jobs/_doc/"):
+			id := strings.TrimPrefix(r.Path, "/velruna-jobs/_doc/")
+			if conflict[id] {
+				return http.StatusConflict, `{"status":409,"error":{"type":"version_conflict_engine_exception","reason":"version conflict"}}`
+			}
+			return http.StatusOK, `{"result":"deleted"}`
+		}
+		return http.StatusInternalServerError, `{"error":"unexpected request: ` + r.Method + ` ` + r.Path + `"}`
+	}
+}
+
+func pruneDeletedIDs(f *fakeOpenSearch) []string {
+	var out []string
+	for _, r := range f.requests {
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.Path, "/velruna-jobs/_doc/") {
+			out = append(out, strings.TrimPrefix(r.Path, "/velruna-jobs/_doc/"))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestPruneTerminalJobsDeletesOnlyTerminalOlderThanCutoff(t *testing.T) {
+	c, fake := newFakeClient(t, pruneResponder(nil))
+	cutoff := time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC)
+
+	got, err := c.PruneTerminalJobs(context.Background(), cutoff, false)
+	if err != nil {
+		t.Fatalf("PruneTerminalJobs: %v", err)
+	}
+	sort.Strings(got)
+	want := []string{"old-cancelled", "old-done", "old-failed"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("pruned = %v, want %v (active/stale and recent records must stay)", got, want)
+	}
+	if deleted := pruneDeletedIDs(fake); strings.Join(deleted, ",") != strings.Join(want, ",") {
+		t.Errorf("deleted documents = %v, want %v", deleted, want)
+	}
+
+	search := fake.requestsFor(http.MethodPost, "/velruna-jobs/_search")
+	if len(search) != 1 {
+		t.Fatalf("search requests = %d, want 1", len(search))
+	}
+	if got := search[0].Query.Get("seq_no_primary_term"); got != "true" {
+		t.Errorf("seq_no_primary_term = %q, want true (CAS needs the version pair)", got)
+	}
+	for _, want := range []string{`"done"`, `"failed"`, `"cancelled"`, `"2026-11-03T00:00:00Z"`} {
+		if !strings.Contains(search[0].Body, want) {
+			t.Errorf("search body misses %s: %s", want, search[0].Body)
+		}
+	}
+}
+
+func TestPruneTerminalJobsSkipsCASConflict(t *testing.T) {
+	c, fake := newFakeClient(t, pruneResponder(map[string]bool{"old-done": true}))
+	cutoff := time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC)
+
+	got, err := c.PruneTerminalJobs(context.Background(), cutoff, false)
+	if err != nil {
+		t.Fatalf("a CAS conflict must be skipped, not fail the sweep: %v", err)
+	}
+	sort.Strings(got)
+	if strings.Join(got, ",") != "old-cancelled,old-failed" {
+		t.Errorf("pruned = %v, want [old-cancelled old-failed]", got)
+	}
+	if deleted := pruneDeletedIDs(fake); strings.Join(deleted, ",") != "old-cancelled,old-done,old-failed" {
+		t.Errorf("delete attempts = %v, want all three attempted", deleted)
+	}
+}
+
+func TestPruneTerminalJobsDryRunDoesNotDelete(t *testing.T) {
+	c, fake := newFakeClient(t, pruneResponder(nil))
+	cutoff := time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC)
+
+	got, err := c.PruneTerminalJobs(context.Background(), cutoff, true)
+	if err != nil {
+		t.Fatalf("PruneTerminalJobs dry run: %v", err)
+	}
+	sort.Strings(got)
+	if strings.Join(got, ",") != "old-cancelled,old-done,old-failed" {
+		t.Errorf("plan = %v, want the three old terminal records", got)
+	}
+	if deleted := pruneDeletedIDs(fake); len(deleted) != 0 {
+		t.Errorf("dry run deleted %v", deleted)
+	}
+}
+
+func TestPruneTerminalJobsRefusesZeroCutoff(t *testing.T) {
+	c, fake := newFakeClient(t, pruneResponder(nil))
+	if _, err := c.PruneTerminalJobs(context.Background(), time.Time{}, false); err == nil {
+		t.Fatal("a zero cutoff must be refused: it would mean every finished record")
+	}
+	if len(fake.requests) != 0 {
+		t.Errorf("a refused prune must not touch the store, saw %d requests", len(fake.requests))
+	}
+}
+
 func TestCountActiveJobs(t *testing.T) {
 	active := startingJob("j1", "k1")
 	active.State = model.JobRunning
@@ -316,5 +556,28 @@ func TestCountActiveJobs(t *testing.T) {
 	}
 	if n != 2 {
 		t.Errorf("active = %d, want 2 (running + starting, not done)", n)
+	}
+}
+
+// TestCountActiveJobsIgnoresStaleSlots pins the freshness filter: a crashed
+// host must not block every future start for the whole retention window, so
+// the count query asks for a fresh pulse (or a young starting row) instead of
+// every active-looking state.
+func TestCountActiveJobsIgnoresStaleSlots(t *testing.T) {
+	store := newFakeJobs()
+	c, fake := newFakeClient(t, func(r recordedRequest) (int, string) { return store.handle(r) })
+
+	if _, err := c.CountActiveJobs(context.Background(), "", ""); err != nil {
+		t.Fatalf("CountActiveJobs: %v", err)
+	}
+	reqs := fake.requestsFor(http.MethodPost, "/velruna-jobs/_search")
+	if len(reqs) != 1 {
+		t.Fatalf("count requests = %d, want 1", len(reqs))
+	}
+	body := reqs[0].Body
+	for _, want := range []string{"heartbeat_at", "created_at", "minimum_should_match"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("count body lacks %q, so stale records would hold slots: %s", want, body)
+		}
 	}
 }

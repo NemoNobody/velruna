@@ -28,20 +28,25 @@ type worksetListInput struct {
 }
 
 type worksetShowInput struct {
-	Name     string   `json:"name" jsonschema:"workset name or alias"`
-	After    int      `json:"after,omitempty" jsonschema:"keep entries after this 1-based position (exclusive)"`
-	Before   int      `json:"before,omitempty" jsonschema:"keep entries before this 1-based position (exclusive)"`
-	Limit    int      `json:"limit,omitempty" jsonschema:"max entries to return (default 50, cap 200)"`
-	Phase    []string `json:"phase,omitempty" jsonschema:"phase filter (todo|in_progress|blocked|testing|done|cancelled); applied before the positional window"`
-	LiveOnly bool     `json:"live_only,omitempty" jsonschema:"keep only entries whose fact is still verified (drop obsolete and missing facts)"`
-	Journal  int      `json:"journal,omitempty" jsonschema:"also return the newest N journal entries (0: no journal)"`
+	Name      string   `json:"name" jsonschema:"workset name or alias"`
+	After     int      `json:"after,omitempty" jsonschema:"keep entries after this 1-based position (exclusive)"`
+	Before    int      `json:"before,omitempty" jsonschema:"keep entries before this 1-based position (exclusive)"`
+	Limit     int      `json:"limit,omitempty" jsonschema:"max entries to return (default 50, cap 200)"`
+	Phase     []string `json:"phase,omitempty" jsonschema:"phase filter (todo|in_progress|blocked|testing|done|cancelled|failed); applied before the positional window"`
+	LiveOnly  bool     `json:"live_only,omitempty" jsonschema:"keep only entries whose fact or workset reference is still verified"`
+	Journal   int      `json:"journal,omitempty" jsonschema:"also return the newest N journal entries (0: no journal)"`
+	Expand    bool     `json:"expand,omitempty" jsonschema:"also walk nested workset references (default depth 1, cap 5)"`
+	Depth     int      `json:"depth,omitempty" jsonschema:"expansion depth with expand (default 1, cap 5)"`
+	WithFacts bool     `json:"with_facts,omitempty" jsonschema:"with expand, include the facts of every child workset"`
 }
 
 type worksetAddInput struct {
 	Name          string   `json:"name" jsonschema:"workset name or alias"`
-	FactIDs       []string `json:"fact_ids" jsonschema:"fact ids to add (at least one)"`
-	Phase         string   `json:"phase,omitempty" jsonschema:"initial phase: todo|in_progress|blocked|testing|done|cancelled (default todo); done is accepted for reference entries"`
+	FactIDs       []string `json:"fact_ids,omitempty" jsonschema:"fact ids to add (a nested reference or fact id is required)"`
+	Worksets      []string `json:"worksets,omitempty" jsonschema:"nested workset references by name or alias (v2)"`
+	Phase         string   `json:"phase,omitempty" jsonschema:"initial phase: todo|in_progress|blocked|testing|done|cancelled|failed (default todo); done is accepted for reference entries"`
 	Note          string   `json:"note,omitempty" jsonschema:"note stored on each added entry"`
+	Priority      *int     `json:"priority,omitempty" jsonschema:"queue priority for the added entries (larger is claimed first by velruna_workset_next)"`
 	ConfirmSecret bool     `json:"confirm_secret,omitempty" jsonschema:"confirm a guard hit on note is a false positive (secret_guard=ask only); set only after the user approved the exact finding"`
 }
 
@@ -52,10 +57,11 @@ type worksetRemoveInput struct {
 
 type worksetPhaseInput struct {
 	Name          string   `json:"name" jsonschema:"workset name or alias"`
-	FactIDs       []string `json:"fact_ids" jsonschema:"fact ids to move (at least one)"`
-	To            string   `json:"to" jsonschema:"target phase: todo|in_progress|blocked|testing|done|cancelled"`
+	FactIDs       []string `json:"fact_ids" jsonschema:"fact ids or nested workset ids to move (at least one)"`
+	To            string   `json:"to" jsonschema:"target phase: todo|in_progress|blocked|testing|done|cancelled|failed"`
 	Note          string   `json:"note,omitempty" jsonschema:"reason for the move (stored in the journal)"`
 	Takeover      bool     `json:"takeover,omitempty" jsonschema:"break a claim held by another author (journaled as an explicit takeover)"`
+	Priority      *int     `json:"priority,omitempty" jsonschema:"also set the entry priority (larger is claimed first by velruna_workset_next)"`
 	ConfirmSecret bool     `json:"confirm_secret,omitempty" jsonschema:"confirm a guard hit on note is a false positive (secret_guard=ask only); set only after the user approved the exact finding"`
 }
 
@@ -82,13 +88,29 @@ type worksetCursorInput struct {
 }
 
 type worksetEntryView struct {
-	Index     int    `json:"index" jsonschema:"1-based position in the workset (after phase/live filters, before the --after/--before window)"`
-	FactID    string `json:"fact_id" jsonschema:"the referenced fact"`
-	FactState string `json:"fact_state" jsonschema:"verified | obsolete | missing | unknown (unknown = the state read did not answer)"`
-	Phase     string `json:"phase" jsonschema:"todo | in_progress | blocked | testing | done | cancelled"`
-	PhaseBy   string `json:"phase_by,omitempty" jsonschema:"author who entered the current phase"`
-	PhaseAt   string `json:"phase_at,omitempty" jsonschema:"RFC3339 timestamp of when the current phase was entered"`
-	Note      string `json:"note,omitempty" jsonschema:"per-entry note"`
+	Index      int    `json:"index" jsonschema:"1-based position in the workset (after phase/live filters, before the --after/--before window)"`
+	Kind       string `json:"kind,omitempty" jsonschema:"fact|workset (empty means fact, the pre-v2 default)"`
+	FactID     string `json:"fact_id,omitempty" jsonschema:"the referenced fact (empty for a workset reference)"`
+	WorksetID  string `json:"workset_id,omitempty" jsonschema:"the referenced workset id (nested references)"`
+	FactState  string `json:"fact_state" jsonschema:"verified | obsolete | missing | unknown (unknown = the state read did not answer)"`
+	Phase      string `json:"phase" jsonschema:"todo | in_progress | blocked | testing | done | cancelled | failed"`
+	PhaseBy    string `json:"phase_by,omitempty" jsonschema:"author who entered the current phase"`
+	PhaseAt    string `json:"phase_at,omitempty" jsonschema:"RFC3339 timestamp of when the current phase was entered"`
+	LeaseUntil string `json:"lease_until,omitempty" jsonschema:"RFC3339 claim deadline written by velruna_workset_next"`
+	Attempts   int    `json:"attempts,omitempty" jsonschema:"how many times next claimed this entry"`
+	Priority   int    `json:"priority,omitempty" jsonschema:"next-queue priority (larger first)"`
+	Note       string `json:"note,omitempty" jsonschema:"per-entry note"`
+}
+
+// worksetChildView is one nested workset in an expanded show answer.
+type worksetChildView struct {
+	Name    string         `json:"name" jsonschema:"child workset slug"`
+	Project string         `json:"project" jsonschema:"child project label"`
+	ID      string         `json:"id" jsonschema:"child workset id"`
+	Entries int            `json:"entries" jsonschema:"number of entries in the child"`
+	Phases  map[string]int `json:"phases,omitempty" jsonschema:"entry count per phase in the child"`
+	Facts   []string       `json:"facts,omitempty" jsonschema:"child fact references (only with with_facts)"`
+	Missing bool           `json:"missing,omitempty" jsonschema:"the referenced workset was deleted"`
 }
 
 type worksetView struct {
@@ -141,6 +163,9 @@ type worksetOutput struct {
 	InProgress       []string             `json:"in_progress,omitempty" jsonschema:"presence line entries: author@host@index for every in_progress entry"`
 	SelfVerified     []string             `json:"self_verified,omitempty" jsonschema:"done entries closed by the author who tested them, when the loaded journal proves it"`
 	TruncatedEntries int                  `json:"truncated_entries,omitempty" jsonschema:"entries omitted from the returned rows because the workset is larger than the cap"`
+	Entry            *worksetEntryView    `json:"entry,omitempty" jsonschema:"the entry claimed by velruna_workset_next"`
+	QueueEmpty       bool                 `json:"queue_empty,omitempty" jsonschema:"true when velruna_workset_next found no claimable entry (not an error)"`
+	Children         []worksetChildView   `json:"children,omitempty" jsonschema:"nested workset summaries (show with expand)"`
 	Hint             string               `json:"hint,omitempty" jsonschema:"next right move (filter order, missing cursor, empty list)"`
 	Redactions       []model.Redaction    `json:"redactions,omitempty" jsonschema:"secret-guard audit rows: what was edited out before the write"`
 }
@@ -308,14 +333,42 @@ func (s *mcpServer) worksetShow(ctx context.Context, req *mcp.CallToolRequest, i
 	} else if len(rows) == 0 {
 		out.Hint = "no entries match the filters (or the workset is empty); " + worksetWindowHint
 	}
+	if in.Expand {
+		depth, derr := worksetExpandDepth(in.Depth, true)
+		if derr != nil {
+			return nil, worksetOutput{}, fmt.Errorf("%s: %v", op, derr)
+		}
+		children, cerr := s.worksetChildren(ctx, c, ws, depth, in.WithFacts)
+		if cerr != nil {
+			return nil, worksetOutput{}, worksetToolError(op, cerr)
+		}
+		out.Children = children
+	}
 	return nil, out, nil
 }
 
 func (s *mcpServer) worksetAdd(ctx context.Context, req *mcp.CallToolRequest, in worksetAddInput) (*mcp.CallToolResult, worksetOutput, error) {
 	const op = "velruna_workset_add"
-	name, ids, phase, err := worksetMutationArgs(op, in.Name, in.FactIDs, in.Phase, false)
+	name, err := model.NormalizeName(in.Name)
 	if err != nil {
-		return nil, worksetOutput{}, err
+		return nil, worksetOutput{}, fmt.Errorf("%s: %v", op, err)
+	}
+	var ids []string
+	if len(in.FactIDs) > 0 {
+		ids, err = normalizeFactIDs(in.FactIDs)
+		if err != nil {
+			return nil, worksetOutput{}, fmt.Errorf("%s: %v", op, err)
+		}
+	}
+	if len(ids) == 0 && len(in.Worksets) == 0 {
+		return nil, worksetOutput{}, fmt.Errorf("%s: at least one fact_id or worksets reference is required", op)
+	}
+	phase, err := parsePhaseValue(in.Phase)
+	if err != nil {
+		return nil, worksetOutput{}, fmt.Errorf("%s: %v", op, err)
+	}
+	if phase == "" {
+		phase = model.PhaseTodo
 	}
 	c, cfg, err := s.worksetToolClient(ctx)
 	if err != nil {
@@ -325,7 +378,13 @@ func (s *mcpServer) worksetAdd(ctx context.Context, req *mcp.CallToolRequest, in
 	if gErr != nil {
 		return nil, worksetOutput{}, fmt.Errorf("%s: %w", op, gErr)
 	}
-	ws, err := c.AddEntries(ctx, name, client.WorksetAdd{FactIDs: ids, Note: in.Note, Phase: phase})
+	ws, err := c.AddEntries(ctx, name, client.WorksetAdd{
+		FactIDs:      ids,
+		WorksetNames: in.Worksets,
+		Note:         in.Note,
+		Phase:        phase,
+		Priority:     in.Priority,
+	})
 	if err != nil {
 		return nil, worksetOutput{}, worksetToolError(op, err)
 	}
@@ -384,6 +443,7 @@ func (s *mcpServer) worksetPhase(ctx context.Context, req *mcp.CallToolRequest, 
 		Note:     in.Note,
 		By:       labels.Author,
 		Takeover: in.Takeover,
+		Priority: in.Priority,
 	})
 	if err != nil {
 		return nil, worksetOutput{}, worksetToolError(op, err)
@@ -503,6 +563,108 @@ func (s *mcpServer) worksetCursor(ctx context.Context, req *mcp.CallToolRequest,
 	return nil, out, nil
 }
 
+// worksetNextInput claims the next queue entry. An empty queue is a normal
+// answer (queue_empty=true), not an error, mirroring the CLI exit code.
+type worksetNextInput struct {
+	Name     string `json:"name" jsonschema:"workset name or alias"`
+	Takeover bool   `json:"takeover,omitempty" jsonschema:"claim an in_progress/blocked entry when no todo row remains"`
+}
+
+func (s *mcpServer) worksetNext(ctx context.Context, req *mcp.CallToolRequest, in worksetNextInput) (*mcp.CallToolResult, worksetOutput, error) {
+	const op = "velruna_workset_next"
+	name, err := model.NormalizeName(in.Name)
+	if err != nil {
+		return nil, worksetOutput{}, fmt.Errorf("%s: %v", op, err)
+	}
+	c, _, err := s.worksetToolClient(ctx)
+	if err != nil {
+		return nil, worksetOutput{}, err
+	}
+	labels := c.AuthorLabels(ctx)
+	ws, entry, err := c.NextEntry(ctx, name, labels.Author, labels.Host, in.Takeover)
+	if errors.Is(err, client.ErrWorksetEmpty) {
+		out := worksetOutput{QueueEmpty: true, Hint: "queue empty: no todo entry to claim"}
+		if ws != nil {
+			out.Workset = worksetViewOf(ws, nil)
+		}
+		return nil, out, nil
+	}
+	if err != nil {
+		return nil, worksetOutput{}, worksetToolError(op, err)
+	}
+	states, serr := worksetStates(ctx, c, []model.Entry{*entry})
+	if serr != nil {
+		return nil, worksetOutput{}, worksetToolError(op, serr)
+	}
+	rows := worksetRows([]model.Entry{*entry}, states)
+	out := worksetOutput{Workset: worksetViewOf(ws, nil)}
+	if len(rows) > 0 {
+		claimed := worksetEntryViewFromRow(rows[0])
+		out.Entry = &claimed
+		out.Hint = "claimed; move it to testing when done, or failed if the attempt cannot continue"
+	}
+	return nil, out, nil
+}
+
+// worksetChildren walks nested workset references for an expanded show. A
+// missing child is reported as a finding-like view instead of failing the whole
+// read; the shared visited set turns a cycle into one skipped edge.
+func (s *mcpServer) worksetChildren(ctx context.Context, c *client.Client, root *model.Workset, depth int, withFacts bool) ([]worksetChildView, error) {
+	visited := map[string]bool{root.ID: true}
+	current := []*model.Workset{root}
+	var out []worksetChildView
+	for level := 1; level <= depth && len(current) > 0; level++ {
+		var next []*model.Workset
+		for _, ws := range current {
+			for _, e := range ws.Entries {
+				if e.EffectiveKind() != model.KindWorkset || e.WorksetID == "" {
+					continue
+				}
+				child, err := c.GetWorksetByID(ctx, e.WorksetID)
+				if errors.Is(err, client.ErrWorksetNotFound) {
+					out = append(out, worksetChildView{Name: e.WorksetID, ID: e.WorksetID, Missing: true})
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+				if visited[child.ID] {
+					continue
+				}
+				visited[child.ID] = true
+				v := worksetChildView{
+					Name:    child.Name,
+					Project: child.Project,
+					ID:      child.ID,
+					Entries: len(child.Entries),
+					Phases:  worksetPhaseCountMap(child.Entries),
+				}
+				if withFacts {
+					for _, fe := range child.Entries {
+						v.Facts = append(v.Facts, worksetRefLabel(fe)+" "+string(fe.Phase))
+					}
+				}
+				out = append(out, v)
+				next = append(next, child)
+			}
+		}
+		current = next
+	}
+	return out, nil
+}
+
+// worksetPhaseCountMap tallies child entries by phase for the expanded view.
+func worksetPhaseCountMap(entries []model.Entry) map[string]int {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make(map[string]int, len(entries))
+	for _, e := range entries {
+		out[string(e.Phase)]++
+	}
+	return out
+}
+
 // worksetMutationArgs validates the name, fact ids and (when required) the
 // target phase shared by add/phase. An empty phase is only an error when the
 // operation requires a target; add defaults to todo at the call site.
@@ -521,7 +683,7 @@ func worksetMutationArgs(op, rawName string, rawIDs []string, rawPhase string, p
 	}
 	if phase == "" {
 		if phaseRequired {
-			return "", nil, "", fmt.Errorf("%s: to is required (todo|in_progress|blocked|testing|done|cancelled)", op)
+			return "", nil, "", fmt.Errorf("%s: to is required (todo|in_progress|blocked|testing|done|cancelled|failed)", op)
 		}
 		phase = model.PhaseTodo
 	}
@@ -569,15 +731,32 @@ func worksetViewOf(ws *model.Workset, rows []worksetRow) *worksetView {
 		UpdatedAt: formatWorksetTime(ws.UpdatedAt),
 	}
 	for _, r := range rows {
-		v.Entries = append(v.Entries, worksetEntryView{
-			Index:     r.Index,
-			FactID:    r.Entry.FactID,
-			FactState: r.State,
-			Phase:     string(r.Entry.Phase),
-			PhaseBy:   r.Entry.PhaseBy,
-			PhaseAt:   formatWorksetTime(r.Entry.PhaseAt),
-			Note:      r.Entry.Note,
-		})
+		v.Entries = append(v.Entries, worksetEntryViewFromRow(r))
+	}
+	return v
+}
+
+// worksetEntryViewFromRow renders one entry (and its resolved state) for the
+// MCP answer. Kind is omitted for a plain fact so a v1 reader sees the same
+// shape it always did.
+func worksetEntryViewFromRow(r worksetRow) worksetEntryView {
+	v := worksetEntryView{
+		Index:     r.Index,
+		FactID:    r.Entry.FactID,
+		WorksetID: r.Entry.WorksetID,
+		FactState: r.State,
+		Phase:     string(r.Entry.Phase),
+		PhaseBy:   r.Entry.PhaseBy,
+		PhaseAt:   formatWorksetTime(r.Entry.PhaseAt),
+		Attempts:  r.Entry.Attempts,
+		Priority:  r.Entry.Priority,
+		Note:      r.Entry.Note,
+	}
+	if r.Entry.EffectiveKind() == model.KindWorkset {
+		v.Kind = string(model.KindWorkset)
+	}
+	if r.Entry.LeaseUntil != nil {
+		v.LeaseUntil = formatWorksetTime(*r.Entry.LeaseUntil)
 	}
 	return v
 }
@@ -677,9 +856,11 @@ func registerWorksetTools(srv *mcp.Server, s *mcpServer) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "velruna_workset_add",
-		Description: "Add one or more fact ids to a workset. The initial phase defaults to " +
-			"todo; done is accepted for reference entries (work already finished). " +
-			"Duplicate ids in one call are collapsed.",
+		Description: "Add one or more fact ids and/or nested workset references to a workset. " +
+			"The initial phase defaults to todo; done is accepted for reference entries (work " +
+			"already finished). Duplicate references in one call are collapsed. worksets " +
+			"resolves each name to its stable id; a reference that would close a cycle is " +
+			"refused (v2). priority orders the queue for velruna_workset_next.",
 	}, s.worksetAdd)
 
 	mcp.AddTool(srv, &mcp.Tool{
@@ -691,10 +872,11 @@ func registerWorksetTools(srv *mcp.Server, s *mcpServer) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "velruna_workset_phase",
 		Description: "Move workset entries to another phase. The phase matrix and the " +
-			"ownership lock are enforced: done is reachable only through testing, and an " +
-			"in_progress/blocked claim held by another author is broken only by takeover, " +
-			"by moving the entry to todo, or by staleness (workset_takeover_seconds). " +
-			"note is the journaled reason.",
+			"ownership lock are enforced: done is reachable only through testing, failed is " +
+			"reachable from in_progress/blocked and reopens only through todo/in_progress, " +
+			"and an in_progress/blocked claim held by another author is broken only by " +
+			"takeover, by moving the entry to todo, or by staleness (workset_takeover_seconds). " +
+			"note is the journaled reason; priority rewrites the next-queue order.",
 	}, s.worksetPhase)
 
 	mcp.AddTool(srv, &mcp.Tool{
@@ -717,4 +899,13 @@ func registerWorksetTools(srv *mcp.Server, s *mcpServer) {
 			"not a journaled change: movers do not append to the workset journal. author and " +
 			"host are stored identity: the secret guard refuses a credential-like label.",
 	}, s.worksetCursor)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "velruna_workset_next",
+		Description: "Claim the next queue entry atomically: the highest priority, then the " +
+			"oldest added_at, moved to in_progress owned by author@host. A CAS conflict " +
+			"re-reads and retries, so two concurrent callers never win the same entry. An " +
+			"empty queue returns queue_empty=true with a hint (not an error). takeover extends " +
+			"the candidates to in_progress/blocked rows when no todo row remains.",
+	}, s.worksetNext)
 }

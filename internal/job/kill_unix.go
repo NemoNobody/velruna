@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
@@ -88,6 +89,14 @@ func ProcessCmdline(pid int) ([]string, error) {
 		return nil, nil
 	}
 	return parts, nil
+}
+
+// setProcessGroup puts the command in its own process group, so the wrapper can
+// signal the command and everything it spawned with one negative pid. Without
+// it the command stays in the wrapper's group and a `kill(-childPid)` cannot
+// reach the grandchildren at all.
+func setProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
 // SignalGroup signals the whole process group led by pid. The wrapper is a

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NemoNobody/velruna/internal/client"
 	"github.com/NemoNobody/velruna/internal/model"
 )
 
@@ -440,5 +441,140 @@ func TestNormalizeFactIDs(t *testing.T) {
 	}
 	if _, err := normalizeFactIDs(nil); err == nil {
 		t.Fatal("no ids: want error")
+	}
+}
+
+// TestWorksetCheckExit pins the command's exit contract: findings exit 1, a
+// clean walk (and a nil report) exit 0.
+func TestWorksetCheckExit(t *testing.T) {
+	if got := worksetCheckExit(nil); got != 0 {
+		t.Errorf("nil report = %d, want 0", got)
+	}
+	if got := worksetCheckExit(&client.WorksetCheckReport{}); got != 0 {
+		t.Errorf("clean report = %d, want 0", got)
+	}
+	dirty := &client.WorksetCheckReport{Findings: []client.WorksetCheckFinding{{Kind: "cycle", Parent: "a"}}}
+	if got := worksetCheckExit(dirty); got != 1 {
+		t.Errorf("report with findings = %d, want 1", got)
+	}
+}
+
+func TestWorksetCheckText(t *testing.T) {
+	out := worksetCheckText(&client.WorksetCheckReport{Worksets: 2, Entries: 4, Findings: []client.WorksetCheckFinding{
+		{Kind: "dangling_workset", Parent: "a", Ref: "ws-9", Chain: []string{"a", "b"}, Detail: "gone"},
+	}})
+	for _, want := range []string{"checked: 2 worksets, 4 entries", "findings: 1", "dangling_workset", "parent=a", "ref=ws-9", "chain=a -> b"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("check text missing %q:\n%s", want, out)
+		}
+	}
+	if clean := worksetCheckText(&client.WorksetCheckReport{Worksets: 1}); !strings.Contains(clean, "clean:") {
+		t.Errorf("clean text missing the clean line: %q", clean)
+	}
+}
+
+func TestWorksetExpandDepth(t *testing.T) {
+	cases := []struct {
+		depth  int
+		expand bool
+		want   int
+		wantOK bool
+	}{
+		{depth: 0, expand: false, want: 0, wantOK: true},
+		{depth: 0, expand: true, want: 1, wantOK: true},
+		{depth: 3, expand: true, want: 3, wantOK: true},
+		{depth: 99, expand: true, want: 5, wantOK: true},
+		{depth: -1, expand: true, wantOK: false},
+	}
+	for _, tc := range cases {
+		got, err := worksetExpandDepth(tc.depth, tc.expand)
+		if !tc.wantOK {
+			if err == nil {
+				t.Errorf("depth=%d expand=%v: want error", tc.depth, tc.expand)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("depth=%d expand=%v = %d, %v; want %d, nil", tc.depth, tc.expand, got, err, tc.want)
+		}
+	}
+}
+
+// TestPrintWorksetExpansionDepthAndVisits pins the show --expand walk: depth
+// bounds the levels, a shared/cyclic child is shown once, and with-facts lists
+// the child's references.
+func TestPrintWorksetExpansionDepthAndVisits(t *testing.T) {
+	root := &model.Workset{ID: "root", Name: "root", Project: "p", Entries: []model.Entry{
+		{Kind: model.KindWorkset, WorksetID: "b"},
+		{Kind: model.KindWorkset, WorksetID: "c"},
+	}}
+	docs := map[string]*model.Workset{
+		"root": root,
+		"b": {ID: "b", Name: "b", Project: "p", Entries: []model.Entry{
+			{Kind: model.KindWorkset, WorksetID: "d"},
+			{Kind: model.KindWorkset, WorksetID: "root"},
+		}},
+		"c": {ID: "c", Name: "c", Project: "p", Entries: []model.Entry{
+			{Kind: model.KindWorkset, WorksetID: "d"},
+		}},
+		"d": {ID: "d", Name: "d", Project: "p", Entries: []model.Entry{
+			{FactID: "f1", Phase: model.PhaseTodo},
+		}},
+	}
+	load := func(id string) (*model.Workset, error) {
+		if ws, ok := docs[id]; ok {
+			return ws, nil
+		}
+		return nil, client.ErrWorksetNotFound
+	}
+
+	var one strings.Builder
+	if err := printWorksetExpansion(&one, root, 1, false, load); err != nil {
+		t.Fatalf("depth 1: %v", err)
+	}
+	if !strings.Contains(one.String(), "child: b") || !strings.Contains(one.String(), "child: c") {
+		t.Errorf("depth 1 missing direct children:\n%s", one.String())
+	}
+	if strings.Contains(one.String(), "child: d") {
+		t.Errorf("depth 1 leaked a grandchild:\n%s", one.String())
+	}
+
+	var two strings.Builder
+	if err := printWorksetExpansion(&two, root, 2, true, load); err != nil {
+		t.Fatalf("depth 2: %v", err)
+	}
+	out := two.String()
+	if strings.Count(out, "child: d  project") != 1 {
+		t.Errorf("shared grandchild d must be shown once:\n%s", out)
+	}
+	if !strings.Contains(out, "already shown: cycle or shared child") {
+		t.Errorf("cycle/visited marker missing:\n%s", out)
+	}
+	if !strings.Contains(out, "f1") {
+		t.Errorf("with-facts did not list the child's fact:\n%s", out)
+	}
+	if !strings.Contains(out, "phases: todo=1") {
+		t.Errorf("phase counters missing:\n%s", out)
+	}
+}
+
+func TestWorksetPhaseCounts(t *testing.T) {
+	got := worksetPhaseCounts([]model.Entry{
+		{Phase: model.PhaseTodo}, {Phase: model.PhaseTodo}, {Phase: model.PhaseFailed},
+	})
+	if got != "todo=2 failed=1" {
+		t.Errorf("worksetPhaseCounts = %q, want todo=2 failed=1", got)
+	}
+	if got := worksetPhaseCounts(nil); got != "none" {
+		t.Errorf("empty counts = %q, want none", got)
+	}
+}
+
+func TestWorksetRefLabel(t *testing.T) {
+	if got := worksetRefLabel(model.Entry{FactID: "f1"}); got != "f1" {
+		t.Errorf("fact label = %q, want f1", got)
+	}
+	if got := worksetRefLabel(model.Entry{Kind: model.KindWorkset, WorksetID: "ws-1"}); got != "workset:ws-1" {
+		t.Errorf("workset label = %q, want workset:ws-1", got)
 	}
 }

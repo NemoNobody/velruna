@@ -51,6 +51,7 @@ func NewRootCmd() *cobra.Command {
 		CredsCmd(),
 		LinksCmd(),
 		WorksetCmd(),
+		JobCmd(),
 		ExecCmd(),
 		McpCmd(),
 	)

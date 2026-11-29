@@ -18,6 +18,10 @@ const (
 	PhaseTesting    Phase = "testing"
 	PhaseDone       Phase = "done"
 	PhaseCancelled  Phase = "cancelled"
+	// PhaseFailed is the v2 hardening state: work that was attempted and
+	// could not continue. It is deliberately NOT done-adjacent — a failure is
+	// not a verification — so it reopens only through todo/in_progress.
+	PhaseFailed Phase = "failed"
 )
 
 // allPhases is the canonical declaration order. It is private so a caller
@@ -29,12 +33,13 @@ var allPhases = []Phase{
 	PhaseTesting,
 	PhaseDone,
 	PhaseCancelled,
+	PhaseFailed,
 }
 
 // ValidPhase reports whether p is one of the workflow phases.
 func ValidPhase(p Phase) bool {
 	switch p {
-	case PhaseTodo, PhaseInProgress, PhaseBlocked, PhaseTesting, PhaseDone, PhaseCancelled:
+	case PhaseTodo, PhaseInProgress, PhaseBlocked, PhaseTesting, PhaseDone, PhaseCancelled, PhaseFailed:
 		return true
 	}
 	return false
@@ -69,6 +74,7 @@ var transitions = map[Phase]map[Phase]bool{
 		PhaseTesting:    true,
 		PhaseDone:       false,
 		PhaseCancelled:  true,
+		PhaseFailed:     false,
 	},
 	PhaseInProgress: {
 		PhaseTodo:       true,
@@ -77,6 +83,7 @@ var transitions = map[Phase]map[Phase]bool{
 		PhaseTesting:    true,
 		PhaseDone:       false,
 		PhaseCancelled:  true,
+		PhaseFailed:     true,
 	},
 	PhaseBlocked: {
 		PhaseTodo:       true,
@@ -85,6 +92,7 @@ var transitions = map[Phase]map[Phase]bool{
 		PhaseTesting:    true,
 		PhaseDone:       false,
 		PhaseCancelled:  true,
+		PhaseFailed:     true,
 	},
 	PhaseTesting: {
 		PhaseTodo:       true,
@@ -93,6 +101,7 @@ var transitions = map[Phase]map[Phase]bool{
 		PhaseTesting:    true,
 		PhaseDone:       true,
 		PhaseCancelled:  true,
+		PhaseFailed:     false,
 	},
 	PhaseDone: {
 		PhaseTodo:       true,
@@ -101,6 +110,7 @@ var transitions = map[Phase]map[Phase]bool{
 		PhaseTesting:    true,
 		PhaseDone:       true,
 		PhaseCancelled:  false,
+		PhaseFailed:     false,
 	},
 	PhaseCancelled: {
 		PhaseTodo:       true,
@@ -109,6 +119,19 @@ var transitions = map[Phase]map[Phase]bool{
 		PhaseTesting:    false,
 		PhaseDone:       false,
 		PhaseCancelled:  true,
+		PhaseFailed:     false,
+	},
+	// failed reopens only through todo/in_progress: a failed attempt is not a
+	// verification (no testing/done) and not a pass back into blocked (that
+	// would let a failed item regain a claim without a fresh start).
+	PhaseFailed: {
+		PhaseTodo:       true,
+		PhaseInProgress: true,
+		PhaseBlocked:    false,
+		PhaseTesting:    false,
+		PhaseDone:       false,
+		PhaseCancelled:  false,
+		PhaseFailed:     true,
 	},
 }
 
@@ -217,16 +240,65 @@ func IsStale(phaseAt, now time.Time, takeoverAfter time.Duration) bool {
 // joining metadata. Storing the value here too would create a second source of
 // truth that silently diverges — a workset is a work queue over facts, not a
 // copy of them.
+// Kind distinguishes a reference to a fact from a reference to another
+// workset. The zero value means fact: documents written before v2 carry no
+// kind and must keep reading as plain fact references without a migration.
+type Kind string
+
+const (
+	KindFact    Kind = "fact"
+	KindWorkset Kind = "workset"
+)
+
+// ValidKind reports whether k names a reference kind. The empty value is
+// accepted as the documented pre-v2 default (fact).
+func ValidKind(k Kind) bool {
+	return k == "" || k == KindFact || k == KindWorkset
+}
+
+// EffectiveKind resolves the stored kind with the pre-v2 default applied.
+func (e Entry) EffectiveKind() Kind {
+	if e.Kind == KindWorkset {
+		return KindWorkset
+	}
+	return KindFact
+}
+
+// RefID is the stable identity of the reference: the fact id for a fact entry
+// and the referenced workset id for a nested workset entry. Callers key
+// presence, state and dedupe maps on it instead of on FactID, so a nested
+// reference cannot silently collide with a fact lookup.
+func (e Entry) RefID() string {
+	if e.EffectiveKind() == KindWorkset {
+		return e.WorksetID
+	}
+	return e.FactID
+}
+
 type Entry struct {
-	FactID  string `json:"fact_id"`
-	Note    string `json:"note,omitempty"`
-	Phase   Phase  `json:"phase"`
-	PhaseBy string `json:"phase_by,omitempty"`
+	FactID string `json:"fact_id"`
+	// Kind/WorksetID are the v2 nesting fields. For a workset entry FactID is
+	// empty and WorksetID names the referenced document by its stable id, so a
+	// rename never breaks the link.
+	Kind      Kind   `json:"kind,omitempty"`
+	WorksetID string `json:"workset_id,omitempty"`
+	Note      string `json:"note,omitempty"`
+	Phase     Phase  `json:"phase"`
+	PhaseBy   string `json:"phase_by,omitempty"`
 	// PhaseAt is when the current phase was entered: the clock the ownership
 	// lock and the staleness takeover are measured against.
 	PhaseAt time.Time `json:"phase_at"`
 	AddedAt time.Time `json:"added_at"`
 	AddedBy string    `json:"added_by"`
+	// LeaseUntil is the v2 claim deadline written by workset next. A pointer
+	// keeps "no lease" distinguishable from a zero timestamp in old documents.
+	LeaseUntil *time.Time `json:"lease_until,omitempty"`
+	// Attempts counts how many times workset next claimed this entry; it is
+	// the cheap signal that a task keeps bouncing back into the queue.
+	Attempts int `json:"attempts,omitempty"`
+	// Priority orders the queue for workset next: a larger value is claimed
+	// first, and added_at breaks ties.
+	Priority int `json:"priority,omitempty"`
 }
 
 // Cursor is one reader's position in a workset (see CursorKey), so agents
@@ -248,6 +320,9 @@ type Cursor struct {
 // the workset document's write counter, bumped on every accepted change so a
 // reader can tell a stale copy from a current one.
 type Workset struct {
+	// SchemaV is the document schema stamp (2 from this binary). It survives a
+	// lost index _meta marker, so a reader can still tell a v2 document apart.
+	SchemaV   int               `json:"schema_v,omitempty"`
 	ID        string            `json:"id"`
 	Name      string            `json:"name"`
 	Aliases   []string          `json:"aliases,omitempty"`
@@ -279,6 +354,31 @@ type WorksetJournalEntry struct {
 	Note     string    `json:"note,omitempty"`
 	By       string    `json:"by"`
 	At       time.Time `json:"at"`
+}
+
+// PruneCursors removes cursors whose UpdatedAt is older than ttl, and returns
+// the removed keys in sorted order (map iteration is random). ttl <= 0 means
+// "no expiry" and removes nothing. The boundary is strict: a cursor exactly at
+// the cutoff is kept, so the TTL behaves as a minimum retention rather than
+// flipping on a clock tick.
+func PruneCursors(c map[string]Cursor, now time.Time, ttl time.Duration) []string {
+	if len(c) == 0 || ttl <= 0 {
+		return nil
+	}
+	cutoff := now.Add(-ttl)
+	removed := make([]string, 0)
+	for k, cur := range c {
+		if cur.UpdatedAt.Before(cutoff) {
+			delete(c, k)
+			removed = append(removed, k)
+		}
+	}
+	for i := 1; i < len(removed); i++ {
+		for j := i; j > 0 && removed[j] < removed[j-1]; j-- {
+			removed[j], removed[j-1] = removed[j-1], removed[j]
+		}
+	}
+	return removed
 }
 
 // MaxCursors bounds the per-reader cursor map. A cursor is navigation state,

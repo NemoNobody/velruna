@@ -162,3 +162,54 @@ func TestWorksetCursorInputConfirmSecret(t *testing.T) {
 		t.Fatal("confirm_secret did not parse")
 	}
 }
+
+// TestWorksetNextAndNestingInputs pins the v2 input keys: next's takeover, the
+// add worksets/priority fields, show's expand/depth/with_facts.
+func TestWorksetNextAndNestingInputs(t *testing.T) {
+	var next worksetNextInput
+	if err := json.Unmarshal([]byte(`{"name":"p2","takeover":true}`), &next); err != nil {
+		t.Fatalf("unmarshal next: %v", err)
+	}
+	if next.Name != "p2" || !next.Takeover {
+		t.Fatalf("next input = %+v", next)
+	}
+
+	var add worksetAddInput
+	if err := json.Unmarshal([]byte(`{"name":"p2","worksets":["child"],"priority":4}`), &add); err != nil {
+		t.Fatalf("unmarshal add: %v", err)
+	}
+	if len(add.Worksets) != 1 || add.Worksets[0] != "child" || add.Priority == nil || *add.Priority != 4 {
+		t.Fatalf("add input = %+v (priority=%v)", add, add.Priority)
+	}
+
+	var show worksetShowInput
+	if err := json.Unmarshal([]byte(`{"name":"p2","expand":true,"depth":3,"with_facts":true}`), &show); err != nil {
+		t.Fatalf("unmarshal show: %v", err)
+	}
+	if !show.Expand || show.Depth != 3 || !show.WithFacts {
+		t.Fatalf("show input = %+v", show)
+	}
+}
+
+// TestWorksetEntryViewCarriesKind pins the v2 entry shape: a nested reference
+// renders kind=workset and workset_id, while a plain fact omits kind so a v1
+// reader sees the old shape.
+func TestWorksetEntryViewCarriesKind(t *testing.T) {
+	views := worksetViewOf(&model.Workset{Name: "p2", Project: "p"}, []worksetRow{
+		{Index: 1, Entry: model.Entry{FactID: "f1", Phase: model.PhaseTodo}, State: "verified"},
+		{Index: 2, Entry: model.Entry{Kind: model.KindWorkset, WorksetID: "ws-1", Phase: model.PhaseTodo, Priority: 3, Attempts: 2}, State: "verified"},
+	}).Entries
+	b, err := json.Marshal(views)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	out := string(b)
+	if strings.Contains(out, `"fact_id":"f1","kind"`) {
+		t.Errorf("a plain fact must omit kind: %s", out)
+	}
+	for _, want := range []string{`"kind":"workset"`, `"workset_id":"ws-1"`, `"priority":3`, `"attempts":2`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("nested entry view missing %s: %s", want, out)
+		}
+	}
+}
