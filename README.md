@@ -285,8 +285,9 @@ the 2 MB `fetch_max_bytes` limit is refused with an error, not trimmed.
 | `velruna fetch <url> [--probe] [--refresh] [-p <p>] [--allow-secret] [--max-chars N] [--block-chars N]` | Fetch a page into the docs index and print its outline: cache-aware, blocks are read on demand; `--max-chars 0` stores the whole document (default `fetch_doc_chars`), `--block-chars` sets the target block size; github URLs that match a local clone print the file path; `--probe` prints pre-fetch metadata (status, content type, `bytes_total` or `unknown`, `bytes_sampled`, method, final url, note) without storing anything and ignores `--refresh`/`--max-chars`/`--block-chars` |
 | `velruna doc <hash> [n\|--section N] [--blocks N] [--full]` | Read a stored document: the outline (default), block `n`, `--blocks N` consecutive blocks, or every block with `--full` (answers are capped at 32000 runes; `next` names the next block; one block is always returned whole even when it alone exceeds the cap) |
 | `velruna docs <query> [--limit N] [-p <p>]` | BM25 search over stored documents (the extracted blocks, never the raw page) |
-| `velruna workset create\|list\|show\|add\|remove\|phase\|rename\|delete\|cursor <args>` | Shared worksets: named ordered queues of fact references with per-entry phases, ownership locks, per-agent cursors and a journal. `done` is reachable only through `testing`; a claimed entry can be released to `todo` by anyone and taken over only by `--takeover` or after `workset_takeover_seconds`. See `docs/worksets.md` |
+| `velruna workset create\|list\|show\|add\|remove\|phase\|rename\|delete\|cursor\|next\|check <args>` | Shared worksets: named ordered queues of fact references with per-entry phases, ownership locks, per-reader cursors and a journal. `add` takes positional ids plus `--fact`, a nested `--workset` reference and `--priority`; `show` filters (`--phase`, `--live-only`, `--after`/`--before`, `--limit`) and walks nested references with `--expand` (optionally `--depth`, `--with-facts`); `next` claims the highest-priority `todo` entry atomically; `check` audits the queue and its nested references without writing. `done` is reachable only through `testing`; a claimed entry can be released to `todo` by anyone and taken over only by `--takeover` or after `workset_takeover_seconds`. See `docs/worksets.md` |
 | `velruna exec [--timeout 120s] [--max-bytes 4194304] [--force] [--propagate-exit] -- <cmd> [args...]` | Run a command inside velruna: the full (secret-guarded) output is stored in the docs index as blocks and only a short summary is printed, so long logs never flood agent context. A repeated identical output answers `unchanged` (dedupe by resolved cwd + argv and the content hash); `--max-bytes` caps stored text (head+tail, `truncated` is reported). See `docs/exec.md` |
+| `velruna job start\|status\|log\|cancel\|gc <args>` | Run a command as a detached job recorded in the store: the worker, its pulse and its log stream live in OpenSearch, so the job outlives the editor session and its output is searchable while it runs. `start -- <cmd>` proves the store writable before spawning (a store that refuses writes refuses the job), is idempotent for the same command from the same directory while active, and refuses a soft concurrency limit unless `--force` is passed (reported as `over_limit`); `status` shows the effective state beside the stored one (`--all`, `--wait`); `log` prints the captured output (`--grep`, `--lines`, `--segment`); `cancel` sets the cancel flag or, with `--force`, verifies the recorded pid and kills the process group; `gc --dry-run` deletes terminal records and old log indices |
 | `velruna mcp` | Run as an MCP server over stdio |
 | `velruna dashboards push [--conf <p>] [--index <i>] [--file <f>]` | Push the embedded OpenSearch Dashboards bundle into the store's `.kibana` index (`velruna dashboards gen-fields` regenerates the bundle's field list) |
 
@@ -312,9 +313,14 @@ given — except an obsolete fact, whose re-add resurrects it (journaled,
 `velruna_status`, `velruna_search`, `velruna_get`, `velruna_add`,
 `velruna_add_batch`, `velruna_patch`, `velruna_patch_batch`, `velruna_list`,
 `velruna_keys`, `velruna_journal`, `velruna_history_info`, `velruna_prune`,
-`velruna_obsolete`, `velruna_fetch_doc`, `velruna_get_doc` and
-`velruna_search_docs` directly. Reads omit
-history unless
+`velruna_obsolete`, `velruna_fetch_doc`, `velruna_get_doc`,
+`velruna_search_docs`, the workset tools (`velruna_workset_create`,
+`velruna_workset_list`, `velruna_workset_show`, `velruna_workset_add`,
+`velruna_workset_remove`, `velruna_workset_phase`, `velruna_workset_rename`,
+`velruna_workset_delete`, `velruna_workset_cursor`, `velruna_workset_next`)
+and the job tools (`velruna_job_start`, `velruna_job_status`,
+`velruna_job_log`, `velruna_job_cancel`) directly — 30 tools in total. Reads
+omit history unless
 `include_history=true` is passed (that chain is the legacy pre-journal
 in-doc array; journal history is read with `velruna_journal` /
 `velruna_history_info`), and carry `age_days`/`stale`. `velruna_list` is

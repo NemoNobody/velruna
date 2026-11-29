@@ -441,6 +441,35 @@ in front:
 - A malformed config file fails loudly — `velruna` prints which file it tried to
   read.
 
+### Async jobs and worksets
+
+The job subsystem and the v2 workset queue are tuned with config-file keys.
+They have no environment-variable overrides and every key is optional:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `jobs_index_name` | `velruna-jobs` | Job record index (one document per job) |
+| `job_logs_index_prefix` | `velruna-joblogs` | Prefix of the daily live-log indices (`<prefix>-YYYY.MM.DD`) |
+| `job_keep_days` | 7 | Delete terminal job records older than this; `0` disables |
+| `job_log_keep_days` | 3 | Delete log indices older than this; `0` deletes chunks right after consolidation |
+| `job_log_segment_bytes` | 8388608 | Split live output into segments at this size; `0` disables rotation |
+| `job_log_max_total_bytes` | 33554432 | Cap on all live chunks of one job; `0` = unlimited |
+| `job_heartbeat_seconds` | 5 | Worker pulse interval; six missed pulses render a job `lost` |
+| `job_start_grace_ms` | 500 | How long `job start` waits for the worker to confirm `running` |
+| `job_timeout_minutes` | 30 | Default job timeout; the CLI `--timeout` flag defaults to 30m, so pass `--timeout 0` to let this key decide |
+| `job_max_exec` | 2 | Soft limit on active `exec` jobs |
+| `job_max_fetch` | 4 | Soft limit on active `fetch` jobs |
+| `job_max_total` | 6 | Soft limit on all active jobs |
+| `job_fetch_per_host` | 2 | Soft limit on active `fetch` jobs per host |
+| `job_redact_tail_bytes` | 8192 | Redaction overlap window of the live log |
+| `workset_cursor_ttl_days` | 7 | Lazy expiry of workset cursors in days; `0` disables it |
+
+Sizes are bytes and `0` means "off" where the table says so. The job
+lifecycle, limits, log streaming and retention are described in
+[docs/jobs.md](jobs.md); the remaining workset keys (`worksets_index_name`,
+`worksets_history_index_period`, `workset_takeover_seconds`) are in
+[docs/worksets.md](worksets.md#config).
+
 Environment variables override the file (the complete list; `velruna status`
 lists the active ones by name, never by value):
 `OPENSEARCH_URL`, `OPENSEARCH_URLS`, `OPENSEARCH_CLUSTER`, `OPENSEARCH_USER`,
