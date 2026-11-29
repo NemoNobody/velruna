@@ -273,7 +273,11 @@ the whole workset, not from the filtered window.`,
 			if err != nil {
 				fatalErr(worksetError(err))
 			}
-			states, err := worksetStates(ctx, c, ws.Entries)
+			// The state read is capped, so it follows the window the reader asked
+			// for rather than the head of the list (a deep --after would otherwise
+			// spend the whole cap on entries the reader never sees).
+			scope := worksetStateScope(ws.Entries, phases, worksetFlags.showLiveOnly, after, before, limit)
+			states, err := worksetStates(ctx, c, scope)
 			if err != nil {
 				fatalErr(worksetError(err))
 			}
@@ -342,7 +346,8 @@ todo; done is accepted on purpose for reference entries (a documented exception
 to the testing-only entry rule, used when the queue lists work already finished).
 
 A nested reference that would close a cycle is refused before anything is
-written (v2).`,
+written (v2). Seeding rejected work with --phase failed is also v2-only: on a
+store that refused the v2 schema marker the add fails closed.`,
 		Args: cobra.MinimumNArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
 			name, err := model.NormalizeName(args[0])
@@ -471,8 +476,9 @@ enforced by the store: a claim held by another author is broken only by
 --takeover, by moving the entry to todo, or by staleness (the claim went quiet
 longer than workset_takeover_seconds).
 
---takeover-after overrides the staleness window for this call (whole seconds;
-the configured value is used when the flag is omitted).`,
+--takeover-after overrides the staleness window for this call (whole seconds).
+An explicit 0 is a real zero window (any timestamp in the past is stale); omit
+the flag to use workset_takeover_seconds.`,
 		Args: cobra.MinimumNArgs(2),
 		Run: func(cmd *cobra.Command, args []string) {
 			name, err := model.NormalizeName(args[0])
@@ -496,7 +502,7 @@ the configured value is used when the flag is omitted).`,
 				priority = &v
 			}
 			if worksetFlags.takeoverAfter < 0 {
-				fatalErr(fmt.Errorf("--takeover-after must be > 0 when set (got %s); omit it to use workset_takeover_seconds", worksetFlags.takeoverAfter))
+				fatalErr(fmt.Errorf("--takeover-after must be >= 0 when set (got %s); omit it to use workset_takeover_seconds", worksetFlags.takeoverAfter))
 			}
 			ctx := context.Background()
 			cfg, err := config.LoadConfig()
@@ -508,11 +514,14 @@ the configured value is used when the flag is omitted).`,
 			if gErr != nil {
 				fatalErr(gErr)
 			}
-			if d := worksetFlags.takeoverAfter; d > 0 {
-				// The store-side client reads the staleness window from its
-				// config; the CLI override is expressed in whole seconds because
-				// workset_takeover_seconds is an int. Round up so a sub-second
-				// value cannot collapse to the rejected zero window.
+			if cmd.Flags().Changed("takeover-after") {
+				// The store-side client reads the staleness window from its config;
+				// the CLI override is whole seconds because workset_takeover_seconds
+				// is an int. Changed (not >0) is the test: an explicit 0 is a real
+				// zero window — any timestamp in the past is already stale — not
+				// "use the config". Round up so a sub-second value cannot collapse
+				// to zero by accident.
+				d := worksetFlags.takeoverAfter
 				cfg.WorksetTakeoverSeconds = int((d + time.Second - 1) / time.Second)
 			}
 			c, err := newClientFromConfig(cfg)
@@ -557,7 +566,7 @@ the configured value is used when the flag is omitted).`,
 	cmd.Flags().BoolVar(&worksetFlags.takeover, "takeover", false,
 		"break a claim held by another author (journaled as an explicit takeover)")
 	cmd.Flags().DurationVar(&worksetFlags.takeoverAfter, "takeover-after", 0,
-		"override the staleness window for this call, e.g. 90s (0: workset_takeover_seconds)")
+		"override the staleness window for this call, e.g. 90s (default: workset_takeover_seconds; 0 = a zero window)")
 	return cmd
 }
 
@@ -617,16 +626,19 @@ repair hatch for a queue wedged behind a vanished claim).`,
 }
 
 // worksetCheckCmd walks a workset read-only and reports integrity findings.
-// Findings exit 1 so a script can gate on it; a clean walk exits 0.
+// Findings exit 2, a check that could not run (unknown workset, store error)
+// exits 1, and a clean walk exits 0: a script must be able to tell "found
+// problems" from "could not check", and neither may read as "clean".
 func worksetCheckCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "check <name>",
 		Short: "Read-only integrity check of a workset and its nested references",
 		Long: `Walk the workset and its nested workset references without writing anything.
-Report cycles, dangling workset links, references to missing facts and
-duplicate references, with the chain that reaches each finding and the
-workset that owns the broken link. Exit 1 when anything is found, 0 on a
-clean workset.`,
+Report cycles, dangling workset links, references to missing facts, duplicate
+references and entries that carry no reference id, with the chain that reaches
+each finding and the workset that owns the broken link. Exit 2 when anything is
+found, 1 when the check could not run (unknown workset or store failure), 0 on
+a clean workset.`,
 		Args: cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
 			name, err := model.NormalizeName(args[0])
@@ -640,27 +652,20 @@ clean workset.`,
 			}
 			rep, err := c.CheckWorkset(ctx, name)
 			if err != nil {
+				// Exit 1: the check did not run. Findings are exit 2 below, so a
+				// store outage can never be mistaken for a dirty workset (or clean).
 				fatalErr(worksetError(err))
 			}
 			if err := writeLine(os.Stdout, worksetCheckText(rep)); err != nil {
 				fatalErr(err)
 			}
-			if code := worksetCheckExit(rep); code != 0 {
-				fatalErr(fmt.Errorf("workset check: %d finding(s) in %q", len(rep.Findings), name))
+			if len(rep.Findings) > 0 {
+				_, _ = io.WriteString(os.Stderr, "workset check: "+strconv.Itoa(len(rep.Findings))+" finding(s) in "+strconv.Quote(name)+"\n")
+				os.Exit(2)
 			}
 		},
 	}
 	return cmd
-}
-
-// worksetCheckExit maps a report to the process exit code: 1 on findings, 0 on
-// a clean walk. It is a pure helper so the contract is testable without
-// os.Exit.
-func worksetCheckExit(rep *client.WorksetCheckReport) int {
-	if rep == nil || len(rep.Findings) == 0 {
-		return 0
-	}
-	return 1
 }
 
 // worksetCheckText renders the check report: the walked size, then one line
@@ -678,7 +683,7 @@ func worksetCheckText(rep *client.WorksetCheckReport) string {
 	b.WriteString(strconv.Itoa(len(rep.Findings)))
 	b.WriteString("\n")
 	if len(rep.Findings) == 0 {
-		b.WriteString("clean: no cycles, dangling references, missing facts or duplicates\n")
+		b.WriteString("clean: no cycles, dangling references, missing facts, duplicates or empty references\n")
 		return b.String()
 	}
 	for _, f := range rep.Findings {
@@ -1221,6 +1226,42 @@ func worksetWindow(entries []model.Entry, states map[string]string, phases []mod
 	return rows
 }
 
+// worksetStateScope narrows the entries whose fact_state a show call needs.
+// The store's state read is capped, so it must follow the window the reader
+// asked for: a --after 300 request must not spend the cap on the first 200
+// entries and render the window as unknown.
+//
+// --live-only filters BEFORE positions, so its surviving set cannot be known
+// without every phase-surviving state; every other call needs only the entries
+// that will render (--limit is the last cut, so it bounds this scope too).
+func worksetStateScope(entries []model.Entry, phases []model.Phase, liveOnly bool, after, before, limit int) []model.Entry {
+	phaseSet := make(map[model.Phase]bool, len(phases))
+	for _, p := range phases {
+		phaseSet[p] = true
+	}
+	out := make([]model.Entry, 0, len(entries))
+	index := 0
+	for _, e := range entries {
+		if len(phaseSet) > 0 && !phaseSet[e.Phase] {
+			continue
+		}
+		index++
+		if !liveOnly {
+			if after > 0 && index <= after {
+				continue
+			}
+			if before > 0 && index >= before {
+				continue
+			}
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 // worksetStates loads fact_state for the entries with one store call per kind
 // (the state of a fact or workset is computed at read time, never stored in the
 // workset). A fact and a nested workset reference resolve against their own
@@ -1382,7 +1423,7 @@ func worksetTable(rows []worksetRow, now time.Time, takeoverAfter time.Duration)
 		b.WriteString("  ")
 		b.WriteString(padRight(displaySafe(by, false), 14))
 		b.WriteString("  ")
-		b.WriteString(padRight(worksetPhaseAge(r.Entry.PhaseAt, now, takeoverAfter), 14))
+		b.WriteString(padRight(worksetPhaseAge(r.Entry.PhaseAt, r.Entry.LockAt(), now, takeoverAfter), 14))
 		b.WriteString("  ")
 		b.WriteString(displaySafe(r.Entry.Note, false))
 		b.WriteString("\n")
@@ -1558,8 +1599,11 @@ func worksetJournalBlock(entries []model.WorksetJournalEntry) string {
 }
 
 // worksetPhaseAge renders the age of phase_at in a compact unit and marks a
-// claim that has gone quiet past the takeover window.
-func worksetPhaseAge(phaseAt, now time.Time, takeoverAfter time.Duration) string {
+// claim that has gone quiet past the takeover window. The stale decision uses
+// lockAt (max of phase_at and lease_until): a leased claim is not stale just
+// because its phase is old, even though the displayed age still counts from
+// phase_at.
+func worksetPhaseAge(phaseAt, lockAt, now time.Time, takeoverAfter time.Duration) string {
 	if phaseAt.IsZero() {
 		return "unknown"
 	}
@@ -1570,7 +1614,7 @@ func worksetPhaseAge(phaseAt, now time.Time, takeoverAfter time.Duration) string
 		age = 0
 	}
 	out := compactDuration(age)
-	if model.IsStale(phaseAt, now, takeoverAfter) {
+	if model.IsStale(lockAt, now, takeoverAfter) {
 		out += " (stale)"
 	}
 	return out

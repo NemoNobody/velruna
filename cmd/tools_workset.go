@@ -299,7 +299,7 @@ func (s *mcpServer) worksetShow(ctx context.Context, req *mcp.CallToolRequest, i
 	if err != nil {
 		return nil, worksetOutput{}, worksetToolError(op, err)
 	}
-	states, err := worksetStates(ctx, c, ws.Entries)
+	states, err := worksetStates(ctx, c, worksetStateScope(ws.Entries, phases, in.LiveOnly, in.After, in.Before, limit))
 	if err != nil {
 		return nil, worksetOutput{}, worksetToolError(op, err)
 	}

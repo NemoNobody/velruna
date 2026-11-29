@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/opensearch-project/opensearch-go/v4"
@@ -187,7 +188,8 @@ func (c *Client) RequireWorksetV2(ctx context.Context) error {
 	if ready {
 		return nil
 	}
-	gate := infraGate("worksets-schema|" + c.storeKey() + "|" + c.worksetsIndex())
+	key := "worksets-schema|" + c.storeKey() + "|" + c.worksetsIndex()
+	gate := infraGate(key)
 	gate.mu.Lock()
 	decided := gate.done
 	gate.mu.Unlock()
@@ -195,6 +197,12 @@ func (c *Client) RequireWorksetV2(ctx context.Context) error {
 		return fmt.Errorf("%w: the worksets store at %s did not answer the schema check "+
 			"(unreachable or unparsable mapping): check opensearch_url and the network, then retry; "+
 			"v2 commands fail closed meanwhile, v1 commands keep working", ErrWorksetV2, c.endpointLabel())
+	}
+	if worksetSchemaRefusalReadOnly(key) {
+		// The cluster is write-protected on purpose: a mapping grant cannot help.
+		return fmt.Errorf("%w: the worksets store at %s is read-only (the cluster refused the schema marker with "+
+			"a read-only block): clear the block on %s or point at a writable store; "+
+			"v1 commands keep working without the v2 fields", ErrWorksetV2, c.endpointLabel(), c.worksetsIndex())
 	}
 	return fmt.Errorf("%w: the worksets store at %s cannot take schema v2: the schema marker could not be confirmed "+
 		"or written; grant mapping write on %s (indices:admin/mappings:write) or check the role; "+
@@ -211,7 +219,8 @@ func (c *Client) RequireWorksetV2(ctx context.Context) error {
 // working) but marks the gate unreadable, which RequireWorksetV2 treats as a
 // fail-closed v2 refusal.
 func (c *Client) reconcileWorksetSchema(ctx context.Context) (bool, error) {
-	gate := infraGate("worksets-schema|" + c.storeKey() + "|" + c.worksetsIndex())
+	key := "worksets-schema|" + c.storeKey() + "|" + c.worksetsIndex()
+	gate := infraGate(key)
 	gate.mu.Lock()
 	defer gate.mu.Unlock()
 	if gate.done {
@@ -228,10 +237,13 @@ func (c *Client) reconcileWorksetSchema(ctx context.Context) (bool, error) {
 	case http.StatusNotFound:
 		// No worksets index yet: it is created with this schema, so v2 is safe.
 		gate.done = true
+		clearWorksetSchemaRefusal(key)
 		return true, nil
 	case http.StatusForbidden, http.StatusUnauthorized:
 		// The role may write but not read mappings. Cache the answer so every
-		// command does not pay a refused GET; v1 works, v2 fails closed.
+		// command does not pay a refused GET; v1 works, v2 fails closed. This is
+		// an authorization answer, not a read-only cluster block.
+		noteWorksetSchemaRefusal(key, false)
 		gate.done, gate.unreadable = true, true
 		return false, nil
 	default:
@@ -256,6 +268,7 @@ func (c *Client) reconcileWorksetSchema(ctx context.Context) (bool, error) {
 		var v int
 		if uerr := json.Unmarshal(raw, &v); uerr != nil {
 			gate.done, gate.unreadable = true, true
+			noteWorksetSchemaRefusal(key, false)
 			return false, nil
 		}
 		if v > found {
@@ -272,7 +285,7 @@ func (c *Client) reconcileWorksetSchema(ctx context.Context) (bool, error) {
 		putBody, _ := json.Marshal(map[string]interface{}{
 			"_meta": map[string]interface{}{worksetsSchemaKey: worksetSchemaVersion},
 		})
-		pstatus, _, perr := c.doSavedObjectRequest(ctx, http.MethodPut,
+		pstatus, pbody, perr := c.doSavedObjectRequest(ctx, http.MethodPut,
 			"/"+c.worksetsIndex()+"/_mapping", putBody)
 		if perr != nil {
 			return false, nil // transient: retry next call, do not cache a refusal
@@ -280,13 +293,51 @@ func (c *Client) reconcileWorksetSchema(ctx context.Context) (bool, error) {
 		if pstatus < 200 || pstatus > 299 {
 			// A refused or failed marker write is remembered: v1 keeps working,
 			// v2 commands fail closed instead of writing fields the index
-			// marker does not acknowledge.
+			// marker does not acknowledge. Remember WHY it was refused: a
+			// deliberate read-only cluster block is not a missing grant, and
+			// sending the operator after a grant that cannot help wastes time.
+			noteWorksetSchemaRefusal(key, readOnlyBlockBody(pbody))
 			gate.done, gate.unreadable = true, true
 			return false, nil
 		}
 	}
 	gate.done, gate.unreadable = true, false
+	clearWorksetSchemaRefusal(key)
 	return true, nil
+}
+
+// worksetSchemaRefusals records why a fail-closed v2 schema check refused, keyed
+// like the install gate. installGate carries only done/unreadable, and the
+// journal infra (which shares it) never needs the read-only/permission split.
+var (
+	worksetSchemaRefusalsMu sync.Mutex
+	worksetSchemaRefusals   = map[string]bool{} // true = read-only cluster block
+)
+
+func noteWorksetSchemaRefusal(key string, readOnly bool) {
+	worksetSchemaRefusalsMu.Lock()
+	worksetSchemaRefusals[key] = readOnly
+	worksetSchemaRefusalsMu.Unlock()
+}
+
+func worksetSchemaRefusalReadOnly(key string) bool {
+	worksetSchemaRefusalsMu.Lock()
+	defer worksetSchemaRefusalsMu.Unlock()
+	return worksetSchemaRefusals[key]
+}
+
+func clearWorksetSchemaRefusal(key string) {
+	worksetSchemaRefusalsMu.Lock()
+	delete(worksetSchemaRefusals, key)
+	worksetSchemaRefusalsMu.Unlock()
+}
+
+// readOnlyBlockBody recognizes a cluster-block refusal in a raw response (the
+// typed error or a 403 status+body). It is the single marker test: the typed
+// isReadOnlyClusterBlock and the schema-marker PUT path must agree on what
+// counts as a block, or one of them sends the operator after the wrong fix.
+func readOnlyBlockBody(body string) bool {
+	return strings.Contains(body, "cluster_block_exception") || strings.Contains(body, "read-only")
 }
 
 // ensureWorksetHistoryIndex prepares one workset journal index. Journal appends
@@ -409,16 +460,16 @@ func (c *Client) ensureIndexWithBody(ctx context.Context, index string, body map
 // is write-protected on purpose) from any other 403. Only the former may be
 // skipped by a read path: swallowing an authorization failure would hide a real
 // permission problem and let the first write fail later with a confusing error.
-// The classification reads the typed error type, like isAlreadyExists: every
+// The marker test is readOnlyBlockBody, shared with the status+body path: every
 // 403 gate must agree on what it is looking at.
 func isReadOnlyClusterBlock(err error) bool {
 	var ste *opensearch.StructError
 	if errors.As(err, &ste) {
-		return ste.Err.Type == "cluster_block_exception" || strings.Contains(ste.Err.Reason, "read-only")
+		return readOnlyBlockBody(ste.Err.Type + " " + ste.Err.Reason)
 	}
 	var se *opensearch.StringError
 	if errors.As(err, &se) {
-		return strings.Contains(se.Err, "cluster_block_exception") || strings.Contains(se.Err, "read-only")
+		return readOnlyBlockBody(se.Err)
 	}
 	return false
 }
