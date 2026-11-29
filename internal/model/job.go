@@ -186,9 +186,17 @@ type Job struct {
 	Error      string     `json:"error,omitempty"`
 	TimedOut   bool       `json:"timed_out,omitempty"`
 
-	LogSegments  int      `json:"log_segments,omitempty"`
-	LogBytes     int64    `json:"log_bytes,omitempty"`
-	DroppedChars int64    `json:"dropped_chars,omitempty"`
+	LogSegments  int   `json:"log_segments,omitempty"`
+	LogBytes     int64 `json:"log_bytes,omitempty"`
+	DroppedChars int64 `json:"dropped_chars,omitempty"`
+	// StreamErrors counts live-chunk appends the store rejected for good. The
+	// bytes behind them are missing from the log, so a reader must see the gap
+	// as a number instead of trusting log_bytes.
+	StreamErrors int `json:"stream_errors,omitempty"`
+	// LogTruncated reports that consolidation kept the head and tail of a
+	// segment and dropped its middle (the stored document is shorter than the
+	// captured stream).
+	LogTruncated bool     `json:"log_truncated,omitempty"`
 	LogDocHashes []string `json:"log_doc_hashes,omitempty"`
 	FinalDocHash string   `json:"final_doc_hash,omitempty"`
 

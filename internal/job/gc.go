@@ -13,7 +13,7 @@ import (
 // test fake is a few slices instead of an OpenSearch server.
 type GCStore interface {
 	PruneTerminalJobs(ctx context.Context, olderThan time.Time, dryRun bool) ([]string, error)
-	DeleteJobLogIndicesBefore(ctx context.Context, cutoff time.Time) ([]string, error)
+	DeleteJobLogIndicesBefore(ctx context.Context, cutoff time.Time) (deleted, skipped []string, err error)
 }
 
 // jobLogIndexLister is an optional capability of a GCStore: list the indices a
@@ -21,14 +21,18 @@ type GCStore interface {
 // silent about indices (deleting during a dry run would be far worse than an
 // empty plan), so the client implements it and the sweep uses it when present.
 type jobLogIndexLister interface {
-	JobLogIndicesBefore(ctx context.Context, cutoff time.Time) ([]string, error)
+	JobLogIndicesBefore(ctx context.Context, cutoff time.Time) (deletable, skipped []string, err error)
 }
 
 // GCReport is the plan a sweep executed (or, in a dry run, would execute).
+// LogIndicesSkipped names the indices that were left in place because their
+// chunks are still the only copy of some job's output; they are not a failure,
+// they are the safety rule doing its job.
 type GCReport struct {
-	Jobs       []string
-	LogIndices []string
-	DryRun     bool
+	Jobs              []string
+	LogIndices        []string
+	LogIndicesSkipped []string
+	DryRun            bool
 }
 
 // Sweep retires old terminal job records and old live-log indices according to
@@ -59,24 +63,23 @@ func Sweep(ctx context.Context, store GCStore, cfg *config.Config, now time.Time
 
 	if cfg.JobLogKeepDays > 0 {
 		cutoff := now.AddDate(0, 0, -cfg.JobLogKeepDays)
-		var (
-			names []string
-			err   error
-		)
 		if dryRun {
 			if lister, ok := store.(jobLogIndexLister); ok {
-				names, err = lister.JobLogIndicesBefore(ctx, cutoff)
-			}
-			if err != nil {
-				return report, fmt.Errorf("job gc: plan job log indices: %w", err)
+				deletable, skipped, err := lister.JobLogIndicesBefore(ctx, cutoff)
+				if err != nil {
+					return report, fmt.Errorf("job gc: plan job log indices: %w", err)
+				}
+				report.LogIndices = deletable
+				report.LogIndicesSkipped = skipped
 			}
 		} else {
-			names, err = store.DeleteJobLogIndicesBefore(ctx, cutoff)
+			deleted, skipped, err := store.DeleteJobLogIndicesBefore(ctx, cutoff)
 			if err != nil {
 				return report, fmt.Errorf("job gc: delete job log indices: %w", err)
 			}
+			report.LogIndices = deleted
+			report.LogIndicesSkipped = skipped
 		}
-		report.LogIndices = names
 	}
 
 	return report, nil

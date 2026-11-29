@@ -5,6 +5,7 @@ package job
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"strconv"
@@ -16,6 +17,16 @@ import (
 // process question (start time, command line). Callers degrade to the checks
 // they do have instead of failing the operation.
 var ErrProcessInfoUnsupported = errors.New("process information is not available on this platform")
+
+// procRoot is where the process table lives. It is a variable so a test can
+// point it at an empty tree and prove the no-procfs degradation (macOS, a
+// locked-down container) instead of only running on such a host.
+var procRoot = "/proc"
+
+// gracefulStop reports whether a soft signal is worth waiting out before the
+// hard kill. A POSIX process can handle SIGTERM; on a platform where it cannot,
+// the caller skips the grace instead of sleeping for nothing.
+func gracefulStop() bool { return true }
 
 // ProcessAlive reports whether a pid currently exists and can still do work.
 // A zombie is reported as not alive: it exists in the pid table only because
@@ -40,7 +51,7 @@ func ProcessAlive(pid int) bool {
 // /proc/<pid>/stat). The boolean is false when the file is unavailable (macOS
 // has no procfs), in which case the caller keeps the plain kill(0) answer.
 func processState(pid int) (byte, bool) {
-	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	raw, err := os.ReadFile(procRoot + "/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
 		return 0, false
 	}
@@ -55,8 +66,14 @@ func processState(pid int) (byte, bool) {
 // /proc/<pid>/stat, in clock ticks since boot). Together with the pid it makes
 // pid reuse detectable.
 func ProcessStartTime(pid int) (uint64, error) {
-	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	raw, err := os.ReadFile(procRoot + "/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
+		// No procfs (macOS, a hardened container): the platform cannot answer,
+		// which is a degradation to report, not a failure to propagate. A missing
+		// pid (ESRCH) is a different matter and still surfaces as an error.
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, ErrProcessInfoUnsupported
+		}
 		return 0, err
 	}
 	// The comm field is parenthesized and may contain spaces and parens, so
@@ -80,8 +97,11 @@ func ProcessStartTime(pid int) (uint64, error) {
 
 // ProcessCmdline returns the argv of a pid, as the kernel recorded it.
 func ProcessCmdline(pid int) ([]string, error) {
-	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
+	raw, err := os.ReadFile(procRoot + "/" + strconv.Itoa(pid) + "/cmdline")
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, ErrProcessInfoUnsupported
+		}
 		return nil, err
 	}
 	parts := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")

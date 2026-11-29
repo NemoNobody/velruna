@@ -14,6 +14,12 @@ import (
 // they do have instead of failing the operation.
 var ErrProcessInfoUnsupported = errors.New("process information is not available on this platform")
 
+// gracefulStop reports whether a soft signal is worth waiting out before the
+// hard kill. taskkill without /F is not a reliable stop for a console process,
+// so Windows goes straight to /F instead of waiting out a grace that changes
+// nothing.
+func gracefulStop() bool { return false }
+
 // processQueryLimitedInformation is PROCESS_QUERY_LIMITED_INFORMATION from
 // winnt.h. It is spelled out here because the syscall package does not export
 // it, and querying with it needs no extra privileges for a process the caller

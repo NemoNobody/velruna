@@ -151,6 +151,8 @@ func TestJobStatusViewJSONKeys(t *testing.T) {
 		HeartbeatAt:       now.Add(-time.Minute),
 		HeartbeatInterval: 5,
 		CreatedAt:         now.Add(-5 * time.Minute),
+		StreamErrors:      1,
+		LogTruncated:      true,
 	}
 	raw, err := json.Marshal(jobStatusViewOf(j, now))
 	if err != nil {
@@ -160,7 +162,7 @@ func TestJobStatusViewJSONKeys(t *testing.T) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"id", "state", "stored_state", "heartbeat_age_s", "stale"} {
+	for _, key := range []string{"id", "state", "stored_state", "heartbeat_age_s", "stale", "stream_errors", "log_truncated"} {
 		if _, ok := m[key]; !ok {
 			t.Errorf("status row lacks %q: %s", key, raw)
 		}

@@ -172,6 +172,38 @@ func TestStreamMaxTotalBytesDropsTheRest(t *testing.T) {
 	}
 }
 
+// TestStreamBudgetAcceptsContinuationBytes pins the budget edge: when the
+// remaining budget is smaller than the rune, a Write that opens with the
+// rune's continuation bytes must apply that prefix instead of dropping the
+// whole write (taking a later rune start would exceed the budget).
+func TestStreamBudgetAcceptsContinuationBytes(t *testing.T) {
+	sink := &fakeSink{}
+	s := NewStreamer(StreamOptions{
+		JobID:           "j1",
+		Sink:            sink,
+		ChunkBytes:      100,
+		RedactTailBytes: 1,
+		MaxTotalBytes:   3,
+	})
+	emoji := []byte("\U0001F600") // F0 9F 98 80
+	// The first write accepts only the lead byte, leaving a 2-byte budget.
+	if _, err := s.Write(emoji[:1]); err != nil {
+		t.Fatalf("Write(lead): %v", err)
+	}
+	// The second write opens with continuation bytes; 2 of them fit.
+	if _, err := s.Write(append(emoji[1:], 'x')); err != nil {
+		t.Fatalf("Write(continuations): %v", err)
+	}
+	// Bytes counts emitted chunks; flush the held tail so the accepted prefix
+	// is accounted.
+	if err := s.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if got := s.Stats().Bytes; got != 3 {
+		t.Errorf("accepted bytes = %d, want the full 3-byte budget (the whole write was dropped)", got)
+	}
+}
+
 func TestStreamKeepsUTF8RunesWholeAcrossWrites(t *testing.T) {
 	sink := &fakeSink{}
 	s := NewStreamer(StreamOptions{
@@ -282,6 +314,11 @@ func TestStreamStoreErrorsDoNotFailTheJob(t *testing.T) {
 
 	if s.Stats().Errors == 0 {
 		t.Error("failed appends were not counted")
+	}
+	stats := s.Stats()
+	if stats.Bytes != 0 || stats.Chunks != 0 {
+		t.Errorf("rejected chunks still advanced the counters: bytes=%d chunks=%d (log_bytes must only count stored bytes)",
+			stats.Bytes, stats.Chunks)
 	}
 	if s.Err() == nil {
 		t.Error("the last store error is not retained")

@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"fmt"
 	"time"
 )
 
@@ -106,6 +105,8 @@ func buildJobsProperties() map[string]interface{} {
 		"log_segments":       map[string]interface{}{"type": "integer"},
 		"log_bytes":          map[string]interface{}{"type": "long"},
 		"dropped_chars":      map[string]interface{}{"type": "long"},
+		"stream_errors":      map[string]interface{}{"type": "integer"},
+		"log_truncated":      map[string]interface{}{"type": "boolean"},
 		"log_doc_hashes":     map[string]interface{}{"type": "keyword"},
 		"final_doc_hash":     map[string]interface{}{"type": "keyword"},
 		"schema_v":           map[string]interface{}{"type": "integer"},
@@ -143,16 +144,4 @@ func (c *Client) EnsureJobsIndexes(ctx context.Context) error {
 // that day. Without it the index would be auto-created with dynamic mappings.
 func (c *Client) ensureJobLogsIndex(ctx context.Context, index string) error {
 	return c.ensureIndexWithBody(ctx, index, buildJobLogsIndexBody(c.indexReplicas(ctx)), "ensure job logs index")
-}
-
-// jobsSchemaRefusal is the shared "newer binary wrote this store" answer; it
-// exists so the message stays identical wherever the check runs.
-func jobsSchemaRefusal(endpoint string) error {
-	return contractErrorf("the jobs store at %s was written by a newer velruna (schema %d): upgrade the binary before using this store",
-		endpoint, jobsSchemaVersion)
-}
-
-// jobStoreKey is the process-wide gate key for the jobs indexes.
-func (c *Client) jobStoreKey() string {
-	return fmt.Sprintf("jobs|%s|%s", c.storeKey(), c.jobsIndex())
 }
