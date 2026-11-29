@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -563,5 +565,24 @@ func TestJobLogNoteExplainsEmptyAnswers(t *testing.T) {
 	}
 	if note := jobLogNote(done, cfg, false, 0, chunks, 3, "", now); !strings.Contains(note, "streamed output is empty") {
 		t.Errorf("empty-stream note = %q", note)
+	}
+}
+
+// TestWorkerCommandDoesNotInheritStdio pins the isolation the MCP server
+// depends on: a worker that inherits the parent's stdout would corrupt the
+// JSON-RPC stream with a single stray write.
+func TestWorkerCommandDoesNotInheritStdio(t *testing.T) {
+	cmd := newWorkerCmd("velruna")
+	if cmd.Stdout != nil || cmd.Stderr != nil {
+		t.Fatalf("worker inherits parent stdio: stdout=%v stderr=%v", cmd.Stdout, cmd.Stderr)
+	}
+	if len(cmd.Args) < 3 || cmd.Args[1] != "job" || cmd.Args[2] != "__run" {
+		t.Fatalf("worker args = %v, want <exe> job __run", cmd.Args)
+	}
+	if runtime.GOOS != "windows" {
+		v := reflect.ValueOf(cmd.SysProcAttr).Elem().FieldByName("Setsid")
+		if !v.IsValid() || !v.Bool() {
+			t.Error("the worker must be detached into its own session on unix")
+		}
 	}
 }
