@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -102,23 +103,58 @@ func TestStartJobBatchBusyHint(t *testing.T) {
 // non-clean outcome: a busy row must not be hidden behind a refusal (or the
 // other way round).
 func TestJobStartBatchHintComposesOutcomes(t *testing.T) {
-	h := jobStartBatchHint(1, 1, 1, 0, 3)
+	h := jobStartBatchHint(jobStartRowCounts{refused: 1, busy: 1, over: 1}, 3)
 	for _, want := range []string{"refused", "already active", "over_limit"} {
 		if !strings.Contains(h, want) {
 			t.Errorf("hint lacks %q: %q", want, h)
 		}
 	}
-	if got := jobStartBatchHint(0, 0, 0, 0, 2); got != "" {
+	if got := jobStartBatchHint(jobStartRowCounts{}, 2); got != "" {
 		t.Errorf("a clean batch must carry no hint, got %q", got)
 	}
-	if h := jobStartBatchHint(0, 1, 0, 0, 1); !strings.Contains(h, "already active") {
+	if h := jobStartBatchHint(jobStartRowCounts{busy: 1}, 1); !strings.Contains(h, "already active") {
 		t.Errorf("a busy-only batch must explain busy: %q", h)
 	}
-	if h := jobStartBatchHint(1, 0, 0, 0, 1); strings.Contains(h, "started over") || !strings.Contains(h, "refused") {
+	if h := jobStartBatchHint(jobStartRowCounts{refused: 1}, 1); strings.Contains(h, "started over") || !strings.Contains(h, "refused") {
 		t.Errorf("a single refusal must be described as a refusal only: %q", h)
 	}
-	if h := jobStartBatchHint(0, 0, 0, 1, 1); !strings.Contains(h, "check job status") {
+	if h := jobStartBatchHint(jobStartRowCounts{failed: 1}, 1); !strings.Contains(h, "check job status") {
 		t.Errorf("a failed row must point at job status: %q", h)
+	}
+	if h := jobStartBatchHint(jobStartRowCounts{unknown: 1}, 1); !strings.Contains(h, "may have run") {
+		t.Errorf("an unknown outcome must say the command may have run: %q", h)
+	}
+}
+
+// TestJobStartRowCounts pins the bucket each start outcome falls into, and the
+// two rules that are easy to get wrong: a command that ran and failed is not a
+// failed start, and a forced over-limit start that died before running is not
+// a start over a limit.
+func TestJobStartRowCounts(t *testing.T) {
+	code := func(n int) *int { return &n }
+	tests := []struct {
+		name string
+		res  jobStartResult
+		err  error
+		want jobStartRowCounts
+	}{
+		{"refused", jobStartResult{State: "refused"}, errors.New("limit"), jobStartRowCounts{refused: 1}},
+		{"spawn failure", jobStartResult{ID: "id", State: "failed"}, errors.New("spawn"), jobStartRowCounts{failed: 1}},
+		{"dedup", jobStartResult{ID: "id", State: "running", Busy: true}, nil, jobStartRowCounts{busy: 1}},
+		{"running", jobStartResult{ID: "id", State: "running", started: true}, nil, jobStartRowCounts{}},
+		{"forced over limit, running", jobStartResult{ID: "id", State: "running", started: true, OverLimit: true}, nil, jobStartRowCounts{over: 1}},
+		{"ran and failed", jobStartResult{ID: "id", State: "failed", started: true, ExitCode: code(7)}, nil, jobStartRowCounts{}},
+		{"died before running", jobStartResult{ID: "id", State: "failed"}, nil, jobStartRowCounts{failed: 1}},
+		{"unknown outcome", jobStartResult{ID: "id", State: "unknown", unknown: true}, nil, jobStartRowCounts{unknown: 1}},
+		{"forced over limit, unknown", jobStartResult{ID: "id", State: "unknown", unknown: true, OverLimit: true}, nil, jobStartRowCounts{unknown: 1}},
+		{"forced over limit, died before running", jobStartResult{ID: "id", State: "failed", OverLimit: true}, nil, jobStartRowCounts{failed: 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := jobStartRowCountsOf(tt.res, tt.err); got != tt.want {
+				t.Errorf("counts = %+v, want %+v", got, tt.want)
+			}
+		})
 	}
 }
 

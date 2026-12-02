@@ -109,10 +109,7 @@ func jobStartRequests(in jobStartInput) ([]jobStartRequest, error) {
 // the jobs that did start.
 func startJobBatch(ctx context.Context, api jobAPI, cfg *config.Config, reqs []jobStartRequest, spawn jobSpawnFunc) jobStartOutput {
 	out := jobStartOutput{Jobs: make([]jobStartResult, 0, len(reqs))}
-	refused := 0
-	busy := 0
-	over := 0
-	failed := 0
+	var total jobStartRowCounts
 	for _, req := range reqs {
 		res, err := startJob(ctx, api, cfg, req, spawn)
 		if err != nil {
@@ -122,70 +119,100 @@ func startJobBatch(ctx context.Context, api jobAPI, cfg *config.Config, reqs []j
 			if res.State == "" || res.State == string(model.JobStarting) {
 				res.State = "refused"
 			}
-			// A refusal never created a record; a spawn failure did (it
-			// carries the id), and --wait can still follow it.
-			if res.ID != "" {
-				failed++
-			} else {
-				refused++
-			}
 		}
-		// A forced start that died before running did not start, whatever
-		// over_limit says about the slot it was granted.
-		if err == nil && res.OverLimit && !(res.State == string(model.JobFailed) && !res.started) {
-			over++
-		}
-		if res.Busy {
-			busy++
-		}
-		if err == nil && res.State == string(model.JobFailed) && !res.started {
-			failed++
-		}
+		c := jobStartRowCountsOf(res, err)
+		total.refused += c.refused
+		total.busy += c.busy
+		total.over += c.over
+		total.failed += c.failed
+		total.unknown += c.unknown
 		out.Jobs = append(out.Jobs, res)
 	}
 	out.Count = len(out.Jobs)
-	out.Hint = jobStartBatchHint(refused, busy, over, failed, out.Count)
+	out.Hint = jobStartBatchHint(total, out.Count)
 	return out
+}
+
+// jobStartRowCounts is the bucket one row falls into. The buckets are mutually
+// exclusive except `over`, which describes a slot, not an outcome: a forced
+// start that died before running gets `failed`, not `over`, and an unreadable
+// outcome is `unknown` (the command may have run).
+type jobStartRowCounts struct {
+	refused int
+	busy    int
+	over    int
+	failed  int
+	unknown int
+}
+
+func jobStartRowCountsOf(res jobStartResult, err error) jobStartRowCounts {
+	var c jobStartRowCounts
+	switch {
+	case err != nil:
+		// A refusal never created a record; a spawn failure did (it
+		// carries the id), and --wait can still follow it.
+		if res.ID != "" {
+			c.failed++
+		} else {
+			c.refused++
+		}
+	case res.Busy:
+		c.busy++
+	case res.State == jobStartStateUnknown:
+		c.unknown++
+	case res.State == string(model.JobFailed) && !res.started:
+		c.failed++
+	}
+	if err == nil && res.OverLimit && res.State != jobStartStateUnknown &&
+		!(res.State == string(model.JobFailed) && !res.started) {
+		c.over++
+	}
+	return c
 }
 
 // jobStartBatchHint names every non-clean outcome in the batch: a mixed answer
 // must not hide the busy rows behind the refused ones (or the other way round).
-// `over` counts only starts that actually happened; a refusal is already
-// reported as one.
-func jobStartBatchHint(refused, busy, over, failed, count int) string {
+func jobStartBatchHint(c jobStartRowCounts, count int) string {
 	var parts []string
-	if refused > 0 {
+	if c.refused > 0 {
 		if count == 1 {
 			parts = append(parts, "the job was refused and did not start; its row carries the error. "+
 				"Fix the cause (or pass force=true for a soft limit) and retry")
 		} else {
 			parts = append(parts, fmt.Sprintf("refused: %d of %d (each row carries its own error; "+
-				"fix the cause, or pass force=true for a soft limit, and retry those rows)", refused, count))
+				"fix the cause, or pass force=true for a soft limit, and retry those rows)", c.refused, count))
 		}
 	}
-	if busy > 0 {
+	if c.busy > 0 {
 		if count == 1 {
 			parts = append(parts, "the command is already active (busy=true, deduped=true); "+
 				"poll it with velruna_job_status or pass force=true to start another copy")
 		} else {
 			parts = append(parts, fmt.Sprintf("busy: %d of %d (already active, busy=true, deduped=true; "+
-				"poll them with velruna_job_status or pass force=true to start another copy)", busy, count))
+				"poll them with velruna_job_status or pass force=true to start another copy)", c.busy, count))
 		}
 	}
-	if failed > 0 {
+	if c.failed > 0 {
 		if count == 1 {
-			parts = append(parts, "the job did not run or could not be confirmed (see its row's error; "+
-				"check job status for the final state)")
+			parts = append(parts, "the job did not run (see its row's error; check job status for the final state)")
 		} else {
 			parts = append(parts, fmt.Sprintf("failed: %d of %d (see each row's error; "+
-				"check job status for the final state)", failed, count))
+				"check job status for the final state)", c.failed, count))
 		}
 	}
-	if over > 0 {
+	if c.unknown > 0 {
+		if count == 1 {
+			parts = append(parts, "the job's outcome could not be read; the command may have run — check job status")
+		} else {
+			parts = append(parts, fmt.Sprintf("unknown: %d of %d (outcome could not be read; "+
+				"the command may have run — check job status)", c.unknown, count))
+		}
+	}
+	if c.over > 0 {
 		if count == 1 {
 			parts = append(parts, "the job started over a soft limit (over_limit=true)")
 		} else {
-			parts = append(parts, fmt.Sprintf("over limit: %d of %d (started over a soft limit, over_limit=true)", over, count))
+			parts = append(parts, fmt.Sprintf("over limit: %d of %d (started over a soft limit, over_limit=true)", c.over, count))
 		}
 	}
 	return strings.Join(parts, " ")
