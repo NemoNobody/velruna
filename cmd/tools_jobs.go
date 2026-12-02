@@ -144,11 +144,11 @@ func jobStartBatchHint(refused, busy, over, count int) string {
 	var parts []string
 	if refused > 0 {
 		if count == 1 {
-			parts = append(parts, "the job was refused; its row carries the error. "+
+			parts = append(parts, "the job was refused and did not start; its row carries the error. "+
 				"Fix the cause (or pass force=true for a soft limit) and retry")
 		} else {
-			parts = append(parts, fmt.Sprintf("%d of %d jobs were refused; each row carries its own error. "+
-				"Fix the cause (or pass force=true for a soft limit) and retry only the refused rows", refused, count))
+			parts = append(parts, fmt.Sprintf("refused: %d of %d did not start (each row carries its own error; "+
+				"fix the cause, or pass force=true for a soft limit, and retry only those rows)", refused, count))
 		}
 	}
 	if busy > 0 {
@@ -156,7 +156,7 @@ func jobStartBatchHint(refused, busy, over, count int) string {
 			parts = append(parts, "the command is already active (busy=true, deduped=true); "+
 				"poll it with velruna_job_status or pass force=true to start another copy")
 		} else {
-			parts = append(parts, fmt.Sprintf("%d of %d commands are already active (busy=true, deduped=true); "+
+			parts = append(parts, fmt.Sprintf("busy: %d of %d are already active (busy=true, deduped=true); "+
 				"poll them with velruna_job_status or pass force=true to start another copy", busy, count))
 		}
 	}
@@ -164,7 +164,7 @@ func jobStartBatchHint(refused, busy, over, count int) string {
 		if count == 1 {
 			parts = append(parts, "the job started over a soft limit (over_limit=true)")
 		} else {
-			parts = append(parts, fmt.Sprintf("%d of %d jobs started over a soft limit (over_limit=true)", over, count))
+			parts = append(parts, fmt.Sprintf("over limit: %d of %d started over a soft limit (over_limit=true)", over, count))
 		}
 	}
 	return strings.Join(parts, " ")

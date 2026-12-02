@@ -141,6 +141,10 @@ type jobStartResult struct {
 	// it is not proof that exec succeeded (the worker writes it before starting
 	// the command), see jobStartExitCode.
 	started bool
+	// unknown marks a start whose outcome could not be read back (the store
+	// failed after the worker exited): it may still have run, so --wait must
+	// keep polling instead of declaring a dead start.
+	unknown bool
 	// Waited marks a CLI --wait answer: the state and exit code are the job's
 	// final ones, not the state at start time.
 	Waited   bool     `json:"waited,omitempty"`
@@ -394,7 +398,7 @@ func awaitJobRunning(ctx context.Context, api jobAPI, id string, exited <-chan e
 			switch {
 			case gerr != nil:
 				return jobStartResult{ID: id, State: string(model.JobFailed),
-					Error: "worker exited before running: " + gerr.Error()}
+					Error: "worker exited before running: " + gerr.Error(), unknown: true}
 			case j.State == model.JobStarting:
 				reason := "worker exited before running"
 				code := jobWaitExitCode(werr)
@@ -490,6 +494,19 @@ func jobStartExitCode(res jobStartResult, err error) int {
 		return 1
 	}
 	return 0
+}
+
+// jobStartCanWait reports whether --wait has a record worth polling. A known
+// failure before `running` is final (waiting would only stall for the
+// never-started timeout); an unreadable outcome is not.
+func jobStartCanWait(res jobStartResult, err error) bool {
+	if err != nil {
+		return false
+	}
+	if res.State == string(model.JobFailed) && !res.started && !res.unknown {
+		return false
+	}
+	return true
 }
 
 // jobStartWritesStdout pins the stream contract: exit 1 stays clean on stdout
@@ -1032,8 +1049,7 @@ Put child flags after --, e.g. 'velruna job start -- go test ./...'.`,
 			// A worker that died before running is a known failure: waiting for
 			// a record the store may still call `starting` would only stall for
 			// the never-started timeout.
-			skipWait := res.State == string(model.JobFailed) && !res.started
-			if err == nil && jobFlags.startWait && !skipWait {
+			if jobFlags.startWait && jobStartCanWait(res, err) {
 				waitCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 				final, werr := awaitJobTerminal(waitCtx, c, res.ID)
 				stop()
