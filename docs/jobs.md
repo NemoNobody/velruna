@@ -6,9 +6,10 @@ so the command outlives the editor or MCP session that launched it and a later
 session can read its log.
 
 This is the asynchronous counterpart of [docs/exec.md](exec.md): exec blocks
-until the command finishes and returns a document; a job returns an id
-immediately, streams its output into the store while it runs, and is read with
-`job log` afterwards. `search`, `get`, `add` and `patch` stay synchronous.
+until the command finishes and returns a document; a job returns an id as soon
+as it is started (with `--wait` it returns when the job is terminal instead),
+streams its output into the store while it runs, and is read with `job log`
+afterwards. `search`, `get`, `add` and `patch` stay synchronous.
 
 A job is one process lifecycle, not a task queue: there is no scheduler, no
 retry, no restart after a reboot and no dependency graph. If a run must be
@@ -104,32 +105,39 @@ sandbox.
 | `--cwd PATH` | Working directory; default: the caller's current directory. It is resolved to an absolute, symlink-free path and must exist |
 | `--kind exec\|fetch` | Limiter class only, not behavior (default `exec`) |
 | `--timeout DURATION` | Kill the job after this long. The flag defaults to 30m; `--timeout 0` uses the configured default (`job_timeout_minutes`, 30m) |
-| `--force` | Start even when a soft concurrency limit is exceeded (the record keeps `over_limit: true`) **and** start a second copy of an already active identical command instead of returning the existing id |
+| `--force` | Start even when a soft concurrency limit is exceeded (**only then** is the record marked `over_limit: true`), **and** start a second copy of an already active identical command instead of returning the existing id |
 | `--wait` | Do not return at `running`: poll until the job is terminal (or turns `lost`) and exit with its own code. A dedup hit waits for the active job instead of starting another |
 | `--json` | Print the result as JSON |
 
 The start call returns when the worker has confirmed `running`, or after the
 start grace (`job_start_grace_ms`, default 500 ms) with a warning. It does not
 wait for the command to finish (see `--wait`). A worker that exits before
-writing `running` is reported as `failed` in the same call.
+writing `running` is reported as `failed` in the same call, and that case is a
+failure exit (see below) because nothing ran.
 
 ### Exit status
 
-`job start` is scriptable because the process status distinguishes the three
+`job start` is scriptable because the process status distinguishes the
 outcomes instead of collapsing them into success/error:
 
 | Exit | Meaning | stdout |
 |---|---|---|
-| `0` | A new job was created | its id |
+| `0` | A new job was created and the worker reached the command (`running`) | its id |
 | `2` | **Busy**: the identical command is already active; nothing was started | the existing id |
-| `1` | The start failed: store unavailable, record not writable, a refusal | the error (stderr) |
+| `1` | The start failed: store unavailable, record not writable, a refusal, or a worker that died before running | usually empty; a result block (with the `id`) is printed when the record was created but the worker failed to start |
+
+A command that starts and finishes quickly with a non-zero code is still a
+`0` start: the job was created and ran, so read `state` and `exit_code` rather
+than treating `0` as "the command succeeded". The stdout column describes the
+text output; with `--json` it is the result object instead.
 
 `2` is the same "findings, not a failure" grammar as `workset check` (0 clean /
 2 findings / 1 error). It is deliberately not `75` (`EX_TEMPFAIL`, which invites
 a retry into the same active job) and not `1` (which would hide "busy" among real
-failures). With `--wait` the status is the job's own instead: `0` for a clean
-done, `1` for failed/cancelled/lost, otherwise the job's exit code (clamped to
-1..255).
+failures). With `--wait` the status is the job's own instead: its exit code,
+`0` for a clean done, `1` for cancelled/lost and for a failed job without a
+usable code (clamped to 1..255). Ctrl-C stops the wait with exit `130`; the job
+keeps running and its id is printed.
 
 ### Idempotency
 
@@ -139,7 +147,8 @@ same directory is `starting` or `running`, another start returns that job's id
 with `deduped: true` / `busy: true` and exit status `2`, and starts nothing; it
 does not consume a second limit slot. Terminal jobs are ignored, so a finished
 command can be run again. Pass `--force` (MCP `force=true`) when a second copy
-is really wanted: it bypasses the dedup and returns a fresh id with status `0`.
+is really wanted: it bypasses the dedup and returns a fresh id with status `0`
+(without `--wait`, which instead reports the new job's own code).
 
 The check is a lookup before the write, not a unique index: two starts issued
 in the same instant can still both create a job. It is a retry guard, not a
@@ -304,7 +313,7 @@ the same process; the liveness check is the remaining guard.
 | Worker killed with SIGKILL | `running`, pulse stops | `lost`, no exit code | The command is in its own process group and may keep running orphaned. `cancel --force` cannot verify a dead pid and refuses; an administrator must remove the record |
 | Host reboot | `running` | `lost`; the command is gone | Same as above. The record still occupies a concurrency slot until removed |
 | Cancel against finish | Whichever terminal write lands first | `cancelled` if the flag was seen before `FinishJob`; otherwise `done`/`failed` | Check `exit_code` and `finished_at`; a forced cancel can win the race |
-| Duplicate start | The existing active row | `deduped: true`, same id, no new process or slot | None; after the job is terminal a new start creates a new job |
+| Duplicate start | The existing active row | `deduped: true` + `busy: true`, same id, CLI exit `2`, no new process or slot | `--wait` to get the result, `--force` to start a second copy; after the job is terminal a new start creates a new job |
 | Spawn fails | `failed` with `error: spawn: ...` | No command ran | Fix the executable or permissions and retry |
 | Log budget reached | Job state unaffected | `dropped_chars` > 0 | Raise `job_log_max_total_bytes` or read the earlier segment documents |
 

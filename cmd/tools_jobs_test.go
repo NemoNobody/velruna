@@ -98,6 +98,24 @@ func TestStartJobBatchBusyHint(t *testing.T) {
 	}
 }
 
+// TestJobStartBatchHintComposesOutcomes pins that a mixed batch names every
+// non-clean outcome: a busy row must not be hidden behind a refusal (or the
+// other way round).
+func TestJobStartBatchHintComposesOutcomes(t *testing.T) {
+	h := jobStartBatchHint(1, 1, 1, 3)
+	for _, want := range []string{"refused", "already active", "over_limit"} {
+		if !strings.Contains(h, want) {
+			t.Errorf("hint lacks %q: %q", want, h)
+		}
+	}
+	if got := jobStartBatchHint(0, 0, 0, 2); got != "" {
+		t.Errorf("a clean batch must carry no hint, got %q", got)
+	}
+	if h := jobStartBatchHint(0, 1, 0, 1); !strings.Contains(h, "already active") {
+		t.Errorf("a busy-only batch must explain busy: %q", h)
+	}
+}
+
 func TestStartJobBatchPartialRefusal(t *testing.T) {
 	api := newFakeJobAPI()
 	api.runningOnGet = true
