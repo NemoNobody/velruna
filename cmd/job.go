@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/NemoNobody/velruna/internal/client"
@@ -136,11 +137,12 @@ type jobStartResult struct {
 	// nothing was started. It is the script-facing spelling of "not an error,
 	// not a start" (CLI exit 2) and the MCP spelling of the same answer.
 	Busy bool `json:"busy,omitempty"`
-	// Started reports that the worker wrote `running` (and therefore reached
-	// the command). A failed record without it died before anything ran.
-	Started bool `json:"started,omitempty"`
-	// Waited marks a --wait answer: the state and exit code are the job's final
-	// ones, not the state at start time.
+	// started reports that the worker recorded `running`; with a nil exit code
+	// it is not proof that exec succeeded (the worker writes it before starting
+	// the command), see jobStartExitCode.
+	started bool
+	// Waited marks a CLI --wait answer: the state and exit code are the job's
+	// final ones, not the state at start time.
 	Waited   bool     `json:"waited,omitempty"`
 	Masked   int      `json:"masked,omitempty"`
 	Warnings []string `json:"warnings,omitempty"`
@@ -457,7 +459,7 @@ func awaitJobTerminal(ctx context.Context, api jobAPI, id string) (*model.Job, e
 			if errors.Is(err, client.ErrJobNotFound) {
 				return nil, fmt.Errorf("job %s disappeared while waiting (removed by gc?): %w", id, err)
 			}
-			return nil, fmt.Errorf("wait for job %s: %w", id, err)
+			return nil, fmt.Errorf("job %s: %w", id, err)
 		}
 		state := j.EffectiveState(time.Now().UTC())
 		if model.TerminalJobState(state) || state == model.JobLost {
@@ -465,7 +467,7 @@ func awaitJobTerminal(ctx context.Context, api jobAPI, id string) (*model.Job, e
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("wait for job %s: %w", id, ctx.Err())
+			return nil, fmt.Errorf("job %s: %w", id, ctx.Err())
 		case <-ticker.C:
 		}
 	}
@@ -473,9 +475,10 @@ func awaitJobTerminal(ctx context.Context, api jobAPI, id string) (*model.Job, e
 
 // jobStartExitCode maps a start outcome to the process status. 0 is reserved
 // for "the command started": a dedup hit is 2 (busy — neither a start nor a
-// failure), a worker that died before writing `running` is 1 (nothing ran),
-// and every real failure stays 1. The split lets a wrapper script tell "already
-// running" from "the store is down" without parsing output.
+// failure), and every real failure stays 1. A failed record is only trusted as
+// "ran" when the worker recorded `running` AND a final exit code: the worker
+// stamps started_at before exec, so a failed exec leaves the former without the
+// latter.
 func jobStartExitCode(res jobStartResult, err error) int {
 	if err != nil {
 		return 1
@@ -483,10 +486,17 @@ func jobStartExitCode(res jobStartResult, err error) int {
 	if res.Deduped {
 		return 2
 	}
-	if res.State == string(model.JobFailed) && !res.Started {
+	if res.State == string(model.JobFailed) && (!res.started || res.ExitCode == nil) {
 		return 1
 	}
 	return 0
+}
+
+// jobStartWritesStdout pins the stream contract: exit 1 stays clean on stdout
+// unless the job record was created — its id is then the most useful thing to
+// print, even though the start itself failed.
+func jobStartWritesStdout(res jobStartResult, err error) bool {
+	return err == nil || res.ID != ""
 }
 
 // jobTerminalExitCode is the `--wait` status: the job's own exit code when it
@@ -551,7 +561,7 @@ func jobStartResultOf(j *model.Job, now time.Time) jobStartResult {
 		Cwd:         j.Cwd,
 		ExitCode:    j.ExitCode,
 		Error:       j.Error,
-		Started:     j.StartedAt != nil,
+		started:     j.StartedAt != nil,
 		Masked:      j.Masked,
 	}
 }
@@ -966,14 +976,15 @@ limits are soft; exceeding one refuses the start unless --force is passed, and
 the forced start is reported as over_limit. --force also starts a second copy
 of an already active command instead of returning the existing id.
 
-Exit status: 0 - a new job was created and the command started (a command
-that finished quickly with a non-zero code still exits 0; read state and
-exit_code); 2 - busy (the identical command is already active, the id is
-printed, nothing was started); 1 - the start failed (store unavailable, a
-refusal, or a worker that died before running). With --wait the status is the
-job's own instead: its exit code, 0 for a clean done, 1 for cancelled/lost
-and for a failed job without a usable code. Ctrl-C stops the wait (exit 130)
-and leaves the job running.
+Exit status: 0 - a new job was created; normally the worker has already
+confirmed running, but after a start-grace timeout the answer is
+state: starting with a warning (read state, not the status alone); 2 - busy
+(the identical command is already active, the id is printed, nothing was
+started); 1 - the start failed (store unavailable, a refusal, a worker that
+died before running, or a failed exec), with the reason on stderr. With
+--wait the status is the job's own instead: its exit code, 0 for a clean
+done, 1 for cancelled/lost and for a failed job without a usable code.
+Ctrl-C/SIGTERM stops the wait (exit 130) and leaves the job running.
 
 Put child flags after --, e.g. 'velruna job start -- go test ./...'.`,
 		Args: cobra.MinimumNArgs(1),
@@ -1007,6 +1018,9 @@ Put child flags after --, e.g. 'velruna job start -- go test ./...'.`,
 			res, err := startJob(ctx, c, cfg, req, spawnJobProcess)
 			exitCode := jobStartExitCode(res, err)
 			writeResult := func() {
+				if !jobStartWritesStdout(res, err) {
+					return
+				}
 				if jobFlags.startJSON {
 					if werr := writeJobJSON(os.Stdout, res); werr != nil {
 						fatalErr(werr)
@@ -1015,8 +1029,12 @@ Put child flags after --, e.g. 'velruna job start -- go test ./...'.`,
 					fatalErr(werr)
 				}
 			}
-			if err == nil && jobFlags.startWait {
-				waitCtx, stop := signal.NotifyContext(ctx, os.Interrupt)
+			// A worker that died before running is a known failure: waiting for
+			// a record the store may still call `starting` would only stall for
+			// the never-started timeout.
+			skipWait := res.State == string(model.JobFailed) && !res.started
+			if err == nil && jobFlags.startWait && !skipWait {
+				waitCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 				final, werr := awaitJobTerminal(waitCtx, c, res.ID)
 				stop()
 				if werr != nil {
@@ -1030,12 +1048,17 @@ Put child flags after --, e.g. 'velruna job start -- go test ./...'.`,
 					}
 					fatalErr(werr)
 				}
-				started := res
+				startAt := res
 				res = jobStartResultOf(final, time.Now().UTC())
-				res.Deduped = started.Deduped
+				res.Deduped = startAt.Deduped
+				res.Busy = startAt.Busy
 				res.Waited = true
-				res.OverLimit = started.OverLimit
-				res.Warnings = started.Warnings
+				// Start-time diagnostics ("check job status") are noise once the
+				// final state is known; the over-limit warning still matters.
+				if startAt.OverLimit {
+					res.OverLimit = true
+					res.Warnings = startAt.Warnings
+				}
 				exitCode = jobTerminalExitCode(final)
 			}
 			writeResult()

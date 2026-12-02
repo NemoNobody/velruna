@@ -123,7 +123,7 @@ func startJobBatch(ctx context.Context, api jobAPI, cfg *config.Config, reqs []j
 			}
 			refused++
 		}
-		if res.OverLimit {
+		if err == nil && res.OverLimit {
 			over++
 		}
 		if res.Busy {
@@ -138,18 +138,34 @@ func startJobBatch(ctx context.Context, api jobAPI, cfg *config.Config, reqs []j
 
 // jobStartBatchHint names every non-clean outcome in the batch: a mixed answer
 // must not hide the busy rows behind the refused ones (or the other way round).
+// `over` counts only starts that actually happened; a refusal is already
+// reported as one.
 func jobStartBatchHint(refused, busy, over, count int) string {
 	var parts []string
 	if refused > 0 {
-		parts = append(parts, fmt.Sprintf("%d of %d jobs were refused; each row carries its own error. "+
-			"Fix the cause (or pass force=true for a soft limit) and retry only the refused rows", refused, count))
+		if count == 1 {
+			parts = append(parts, "the job was refused; its row carries the error. "+
+				"Fix the cause (or pass force=true for a soft limit) and retry")
+		} else {
+			parts = append(parts, fmt.Sprintf("%d of %d jobs were refused; each row carries its own error. "+
+				"Fix the cause (or pass force=true for a soft limit) and retry only the refused rows", refused, count))
+		}
 	}
 	if busy > 0 {
-		parts = append(parts, fmt.Sprintf("%d of %d commands are already active (busy=true, deduped=true); "+
-			"poll them with velruna_job_status or pass force=true to start another copy", busy, count))
+		if count == 1 {
+			parts = append(parts, "the command is already active (busy=true, deduped=true); "+
+				"poll it with velruna_job_status or pass force=true to start another copy")
+		} else {
+			parts = append(parts, fmt.Sprintf("%d of %d commands are already active (busy=true, deduped=true); "+
+				"poll them with velruna_job_status or pass force=true to start another copy", busy, count))
+		}
 	}
 	if over > 0 {
-		parts = append(parts, fmt.Sprintf("%d of %d jobs started over a soft limit (over_limit=true)", over, count))
+		if count == 1 {
+			parts = append(parts, "the job started over a soft limit (over_limit=true)")
+		} else {
+			parts = append(parts, fmt.Sprintf("%d of %d jobs started over a soft limit (over_limit=true)", over, count))
+		}
 	}
 	return strings.Join(parts, " ")
 }

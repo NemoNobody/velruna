@@ -30,10 +30,11 @@ notes).
 ### Changed
 
 - `job start` exit status now distinguishes outcomes: `0` when a new job was
-  created and the worker reached the command, `2` for a busy answer (the
-  identical command is already active; the existing id is printed and nothing
-  starts), `1` for a failure — including a worker that died before writing
-  `running`. MCP `velruna_job_start` reports the busy case as `busy: true` +
+  created (the row's `state` says whether the worker already confirmed
+  `running`), `2` for a busy answer (the identical command is already active;
+  the existing id is printed and nothing starts), `1` for a failure — including
+  a worker that died before writing `running` or an exec that failed. MCP
+  `velruna_job_start` reports the busy case as `busy: true` +
   `deduped: true` with a composed `hint` instead of an error. New
   `job start --wait` polls until the job is terminal (or turns lost) and exits
   with its own code; `--force` now also starts a second copy of an already
