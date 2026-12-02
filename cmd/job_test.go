@@ -40,6 +40,9 @@ type fakeJobAPI struct {
 	// find is what FindActiveJobByKey answers (the idempotency fixture).
 	find *model.Job
 
+	// getFailures makes the next N GetJob calls fail with a transient error.
+	getFailures int
+
 	counts     map[model.JobLimiter]int
 	hostCounts map[string]int
 	countFn    func(limiter model.JobLimiter, host string) int
@@ -78,6 +81,10 @@ func (f *fakeJobAPI) CreateJob(ctx context.Context, j *model.Job) error {
 func (f *fakeJobAPI) GetJob(ctx context.Context, id string) (*model.Job, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.getFailures > 0 {
+		f.getFailures--
+		return nil, errors.New("fake: transient store failure")
+	}
 	j, ok := f.jobs[id]
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", client.ErrJobNotFound, id)
@@ -453,6 +460,34 @@ func TestAwaitJobTerminalReportsAVanishedJob(t *testing.T) {
 		t.Fatal("awaitJobTerminal on a missing job must return an error")
 	} else if !strings.Contains(err.Error(), "disappeared") {
 		t.Errorf("error = %v, want the disappeared-job wording", err)
+	}
+}
+
+// TestAwaitJobTerminalToleratesTransientReadErrors pins that a long --wait
+// survives a blip instead of failing on the first read error.
+func TestAwaitJobTerminalToleratesTransientReadErrors(t *testing.T) {
+	api := newFakeJobAPI()
+	api.jobs["j5"] = &model.Job{ID: "j5", State: model.JobDone}
+	api.getFailures = 2
+
+	j, err := awaitJobTerminal(context.Background(), api, "j5")
+	if err != nil {
+		t.Fatalf("awaitJobTerminal: %v", err)
+	}
+	if j.State != model.JobDone {
+		t.Errorf("state = %q, want done", j.State)
+	}
+}
+
+// TestAwaitJobTerminalGivesUpOnPersistentReadErrors pins that a dead store
+// still ends the wait: retries are bounded.
+func TestAwaitJobTerminalGivesUpOnPersistentReadErrors(t *testing.T) {
+	api := newFakeJobAPI()
+	api.jobs["j6"] = &model.Job{ID: "j6", State: model.JobRunning, HeartbeatAt: time.Now().UTC()}
+	api.getFailures = 100
+
+	if _, err := awaitJobTerminal(context.Background(), api, "j6"); err == nil {
+		t.Fatal("awaitJobTerminal must give up after the retry budget")
 	}
 }
 
@@ -948,6 +983,9 @@ func TestJobStartWaitOnDuplicate(t *testing.T) {
 		}
 		if !strings.Contains(out.stdout, "waited for the already active job") {
 			t.Errorf("stdout does not say the existing job was waited out: %s", out.stdout)
+		}
+		if !strings.Contains(out.stdout, "waited: true") {
+			t.Errorf("stdout lacks the waited marker: %s", out.stdout)
 		}
 	})
 	t.Run("failed returns the job code", func(t *testing.T) {
