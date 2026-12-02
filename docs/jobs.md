@@ -112,8 +112,9 @@ sandbox.
 The start call returns when the worker has confirmed `running`, or after the
 start grace (`job_start_grace_ms`, default 500 ms) with a warning. It does not
 wait for the command to finish (see `--wait`). A worker that exits before
-writing `running` is reported as `failed` in the same call, and that case is a
-failure exit (see below) because nothing ran.
+writing `running` is reported as `failed` in the same call and exits 1 (see
+below). If the store read-back itself fails, the outcome is unknown: the
+command may have run, so `--wait` keeps polling and `job status` is the answer.
 
 ### Exit status
 
@@ -124,7 +125,7 @@ outcomes instead of collapsing them into success/error:
 |---|---|---|
 | `0` | A new job was created. Normally the worker has already confirmed `running`; after a start-grace timeout the answer is `state: starting` with a warning, so read `state` | a result block containing `id: ...` |
 | `2` | **Busy**: the identical command is already active; nothing was started (without `--wait`, which exits with the job's own code instead) | a result block containing the existing `id: ...` |
-| `1` | The start failed: store unavailable, record not writable, a refusal, a worker that died before running, or a command launch that failed and was observed | for a pre-spawn failure, empty (the reason is on stderr); when the record was created, a result block with the `id` and the `error:` line |
+| `1` | The start failed: store unavailable, record not writable, a refusal, a worker that could not be spawned, a worker that died before running, or a command launch that failed and was observed | for a pre-spawn failure, empty (the reason is on stderr); when the record was created, a result block with the `id` and the `error:` line |
 
 A command that starts and finishes quickly with a non-zero code is still a
 `0` start: the job was created and ran, so read `state` and `exit_code` rather
@@ -133,8 +134,8 @@ launch that fails: when the start call answered while the record still showed
 `running`, it is `0`, and the record turns `failed` without an `exit_code`
 moments later — use `--wait` (which then exits `1`) or `job status` when you
 need a definite outcome. The stdout column describes the text output; with
-`--json` it is one result object instead (parse that, not the human block); a
-`--wait` answer additionally carries `waited: true`.
+`--json` it is one result object instead (parse that, not the human block); with
+`--json`, a `--wait` answer that actually waited carries `waited: true`.
 
 `2` is the same "findings, not a failure" grammar as `workset check` (0 clean /
 2 findings / 1 error). It is deliberately not `75` (`EX_TEMPFAIL`, which invites

@@ -110,8 +110,9 @@ func jobStartRequests(in jobStartInput) ([]jobStartRequest, error) {
 func startJobBatch(ctx context.Context, api jobAPI, cfg *config.Config, reqs []jobStartRequest, spawn jobSpawnFunc) jobStartOutput {
 	out := jobStartOutput{Jobs: make([]jobStartResult, 0, len(reqs))}
 	refused := 0
-	over := 0
 	busy := 0
+	over := 0
+	failed := 0
 	for _, req := range reqs {
 		res, err := startJob(ctx, api, cfg, req, spawn)
 		if err != nil {
@@ -121,7 +122,13 @@ func startJobBatch(ctx context.Context, api jobAPI, cfg *config.Config, reqs []j
 			if res.State == "" || res.State == string(model.JobStarting) {
 				res.State = "refused"
 			}
-			refused++
+			// A refusal never created a record; a spawn failure did (it
+			// carries the id), and --wait can still follow it.
+			if res.ID != "" {
+				failed++
+			} else {
+				refused++
+			}
 		}
 		if err == nil && res.OverLimit {
 			over++
@@ -129,10 +136,13 @@ func startJobBatch(ctx context.Context, api jobAPI, cfg *config.Config, reqs []j
 		if res.Busy {
 			busy++
 		}
+		if err == nil && res.State == string(model.JobFailed) {
+			failed++
+		}
 		out.Jobs = append(out.Jobs, res)
 	}
 	out.Count = len(out.Jobs)
-	out.Hint = jobStartBatchHint(refused, busy, over, out.Count)
+	out.Hint = jobStartBatchHint(refused, busy, over, failed, out.Count)
 	return out
 }
 
@@ -140,15 +150,15 @@ func startJobBatch(ctx context.Context, api jobAPI, cfg *config.Config, reqs []j
 // must not hide the busy rows behind the refused ones (or the other way round).
 // `over` counts only starts that actually happened; a refusal is already
 // reported as one.
-func jobStartBatchHint(refused, busy, over, count int) string {
+func jobStartBatchHint(refused, busy, over, failed, count int) string {
 	var parts []string
 	if refused > 0 {
 		if count == 1 {
 			parts = append(parts, "the job was refused and did not start; its row carries the error. "+
 				"Fix the cause (or pass force=true for a soft limit) and retry")
 		} else {
-			parts = append(parts, fmt.Sprintf("refused: %d of %d did not start (each row carries its own error; "+
-				"fix the cause, or pass force=true for a soft limit, and retry only those rows)", refused, count))
+			parts = append(parts, fmt.Sprintf("refused: %d of %d (each row carries its own error; "+
+				"fix the cause, or pass force=true for a soft limit, and retry those rows)", refused, count))
 		}
 	}
 	if busy > 0 {
@@ -156,15 +166,24 @@ func jobStartBatchHint(refused, busy, over, count int) string {
 			parts = append(parts, "the command is already active (busy=true, deduped=true); "+
 				"poll it with velruna_job_status or pass force=true to start another copy")
 		} else {
-			parts = append(parts, fmt.Sprintf("busy: %d of %d are already active (busy=true, deduped=true); "+
-				"poll them with velruna_job_status or pass force=true to start another copy", busy, count))
+			parts = append(parts, fmt.Sprintf("busy: %d of %d (already active, busy=true, deduped=true; "+
+				"poll them with velruna_job_status or pass force=true to start another copy)", busy, count))
+		}
+	}
+	if failed > 0 {
+		if count == 1 {
+			parts = append(parts, "the job did not run or could not be confirmed (see its row's error; "+
+				"check job status for the final state)")
+		} else {
+			parts = append(parts, fmt.Sprintf("failed: %d of %d (see each row's error; "+
+				"check job status for the final state)", failed, count))
 		}
 	}
 	if over > 0 {
 		if count == 1 {
 			parts = append(parts, "the job started over a soft limit (over_limit=true)")
 		} else {
-			parts = append(parts, fmt.Sprintf("over limit: %d of %d started over a soft limit (over_limit=true)", over, count))
+			parts = append(parts, fmt.Sprintf("over limit: %d of %d (started over a soft limit, over_limit=true)", over, count))
 		}
 	}
 	return strings.Join(parts, " ")

@@ -20,6 +20,17 @@ notes).
   `job_max_total`, `job_fetch_per_host`, counted from the store at start time)
   keep a burst of builds and fetches from starving the machine; argv is
   redacted before it is stored.
+- `job start` exit status distinguishes outcomes:
+- `job start` exit status distinguishes outcomes: `0` when the start created a
+  job and did not fail (the row's `state` says whether the worker already
+  confirmed `running`), `2` for a busy answer (the identical command is
+  already active; the existing id is printed and nothing starts), `1` for a
+  failure — including a worker that died before writing `running` or a command
+  launch failure that was observed. MCP `velruna_job_start` reports the busy
+  case as `busy: true` + `deduped: true` with a composed `hint` instead of an
+  error. `job start --wait` polls until the job is terminal (or turns lost) and
+  exits with its own code; `--force` also starts a second copy of an already
+  active command, not just past a soft limit.
 - config: `jobs_index_name`, `job_logs_index_prefix`, `job_keep_days`,
   `job_log_keep_days`, `job_log_segment_bytes`, `job_log_max_total_bytes`,
   `job_heartbeat_seconds`, `job_start_grace_ms`, `job_timeout_minutes`,
@@ -29,17 +40,6 @@ notes).
 
 ### Changed
 
-- `job start` exit status now distinguishes outcomes: `0` when the start
-  created a job and did not fail (the row's `state` says whether the worker
-  already confirmed `running`), `2` for a busy answer (the identical command
-  is already active; the existing id is printed and nothing starts), `1` for a
-  failure — including a worker that died before writing `running` or a command
-  launch failure that was observed. MCP
-  `velruna_job_start` reports the busy case as `busy: true` +
-  `deduped: true` with a composed `hint` instead of an error. New
-  `job start --wait` polls until the job is terminal (or turns lost) and exits
-  with its own code; `--force` now also starts a second copy of an already
-  active command, not just past a soft limit.
 - Worksets v2: nested worksets (a workset can reference other worksets, with a
   cycle check), `workset next` (atomic claim of the next queue entry),
   `workset check` (read-only integrity walk over nested references) and

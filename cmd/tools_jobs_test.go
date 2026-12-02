@@ -102,20 +102,23 @@ func TestStartJobBatchBusyHint(t *testing.T) {
 // non-clean outcome: a busy row must not be hidden behind a refusal (or the
 // other way round).
 func TestJobStartBatchHintComposesOutcomes(t *testing.T) {
-	h := jobStartBatchHint(1, 1, 1, 3)
+	h := jobStartBatchHint(1, 1, 1, 0, 3)
 	for _, want := range []string{"refused", "already active", "over_limit"} {
 		if !strings.Contains(h, want) {
 			t.Errorf("hint lacks %q: %q", want, h)
 		}
 	}
-	if got := jobStartBatchHint(0, 0, 0, 2); got != "" {
+	if got := jobStartBatchHint(0, 0, 0, 0, 2); got != "" {
 		t.Errorf("a clean batch must carry no hint, got %q", got)
 	}
-	if h := jobStartBatchHint(0, 1, 0, 1); !strings.Contains(h, "already active") {
+	if h := jobStartBatchHint(0, 1, 0, 0, 1); !strings.Contains(h, "already active") {
 		t.Errorf("a busy-only batch must explain busy: %q", h)
 	}
-	if h := jobStartBatchHint(1, 0, 0, 1); strings.Contains(h, "started over") || !strings.Contains(h, "refused") {
+	if h := jobStartBatchHint(1, 0, 0, 0, 1); strings.Contains(h, "started over") || !strings.Contains(h, "refused") {
 		t.Errorf("a single refusal must be described as a refusal only: %q", h)
+	}
+	if h := jobStartBatchHint(0, 0, 0, 1, 1); !strings.Contains(h, "check job status") {
+		t.Errorf("a failed row must point at job status: %q", h)
 	}
 }
 
