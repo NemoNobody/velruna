@@ -38,7 +38,7 @@ type jobStartInput struct {
 type jobStartOutput struct {
 	Jobs  []jobStartResult `json:"jobs" jsonschema:"one result per requested command, in request order"`
 	Count int              `json:"count" jsonschema:"number of results"`
-	Hint  string           `json:"hint,omitempty" jsonschema:"next right move (partial refusal, over-limit start)"`
+	Hint  string           `json:"hint,omitempty" jsonschema:"next right move (partial refusal, busy, failed, over-limit start)"`
 }
 
 type jobStatusInput struct {
@@ -130,13 +130,15 @@ func startJobBatch(ctx context.Context, api jobAPI, cfg *config.Config, reqs []j
 				refused++
 			}
 		}
-		if err == nil && res.OverLimit {
+		// A forced start that died before running did not start, whatever
+		// over_limit says about the slot it was granted.
+		if err == nil && res.OverLimit && !(res.State == string(model.JobFailed) && !res.started) {
 			over++
 		}
 		if res.Busy {
 			busy++
 		}
-		if err == nil && res.State == string(model.JobFailed) {
+		if err == nil && res.State == string(model.JobFailed) && !res.started {
 			failed++
 		}
 		out.Jobs = append(out.Jobs, res)
@@ -329,7 +331,8 @@ func registerJobTools(srv *mcp.Server, s *mcpServer) {
 			"start. The same command from the same directory is idempotent while it " +
 			"is active: that row is a SUCCESS with deduped=true and busy=true (nothing " +
 			"was started), and the top-level hint says so — poll it instead of retrying. " +
-			"Soft concurrency limits " +
+			"A batch also hints failed rows (a created record whose worker did not reach " +
+			"the command or whose outcome could not be read). Soft concurrency limits " +
 			"(job_max_exec/fetch/total, fetch per host) refuse the start unless " +
 			"force=true, which also starts a second copy of an active command; a forced " +
 			"start is marked over_limit. Secret-shaped argv " +

@@ -26,6 +26,10 @@ import (
 // is written (and read back) before the worker is spawned, and every reader
 // derives liveness from the recorded pulse rather than from local processes.
 const (
+	// jobStartStateUnknown is a result-level state: the job record exists but
+	// its outcome could not be read back, so the command may still have run.
+	jobStartStateUnknown = "unknown"
+
 	// jobDefaultTimeout is the CLI default: zero means "use job_timeout_minutes",
 	// so the config knob stays the single source of truth. A literal flag value
 	// overrides it; zero from an API caller does the same.
@@ -397,7 +401,7 @@ func awaitJobRunning(ctx context.Context, api jobAPI, id string, exited <-chan e
 			j, gerr := api.GetJob(ctx, id)
 			switch {
 			case gerr != nil:
-				return jobStartResult{ID: id, State: string(model.JobFailed),
+				return jobStartResult{ID: id, State: jobStartStateUnknown,
 					Error: "worker exited; its record could not be read (" + gerr.Error() +
 						"); the command may have run — check job status", unknown: true}
 			case j.State == model.JobStarting:
@@ -490,6 +494,9 @@ func jobStartExitCode(res jobStartResult, err error) int {
 	}
 	if res.Deduped {
 		return 2
+	}
+	if res.State == jobStartStateUnknown {
+		return 1
 	}
 	if res.State == string(model.JobFailed) && (!res.started || res.ExitCode == nil) {
 		return 1

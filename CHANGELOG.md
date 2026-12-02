@@ -20,7 +20,6 @@ notes).
   `job_max_total`, `job_fetch_per_host`, counted from the store at start time)
   keep a burst of builds and fetches from starving the machine; argv is
   redacted before it is stored.
-- `job start` exit status distinguishes outcomes:
 - `job start` exit status distinguishes outcomes: `0` when the start created a
   job and did not fail (the row's `state` says whether the worker already
   confirmed `running`), `2` for a busy answer (the identical command is
