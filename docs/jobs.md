@@ -136,7 +136,8 @@ launch that fails: when the start call answered while the record still showed
 moments later — use `--wait` (which then exits `1`) or `job status` when you
 need a definite outcome. The stdout column describes the text output; with
 `--json` it is one result object instead (parse that, not the human block); a
-`--wait` answer carries `waited: true` in both the text block and the JSON.
+`--wait` answer that actually waited carries `waited: true` in both the text
+block and the JSON.
 
 `2` is the same "findings, not a failure" grammar as `workset check` (0 clean /
 2 findings / 1 error). It is deliberately not `75` (`EX_TEMPFAIL`, which invites

@@ -53,10 +53,10 @@ const (
 	// jobStatusPoll is the wait poll interval.
 	jobStatusPoll = 250 * time.Millisecond
 
-	// jobWaitReadRetries is how many consecutive store read failures
-	// `--wait` tolerates before giving up: a long wait must survive a
-	// transient blip, but not a dead store.
-	jobWaitReadRetries = 5
+	// jobWaitReadAttempts is how many consecutive store read failures `--wait`
+	// tolerates: the Nth fails the wait (a long wait must survive a blip, not
+	// a dead store).
+	jobWaitReadAttempts = 5
 )
 
 // jobAPI is the slice of *client.Client the job commands use. Narrowing it
@@ -476,7 +476,7 @@ func awaitJobTerminal(ctx context.Context, api jobAPI, id string) (*model.Job, e
 				return nil, fmt.Errorf("job %s disappeared while waiting (removed by gc?): %w", id, err)
 			}
 			failures++
-			if failures >= jobWaitReadRetries {
+			if failures >= jobWaitReadAttempts {
 				return nil, fmt.Errorf("job %s: %w", id, err)
 			}
 		} else {
