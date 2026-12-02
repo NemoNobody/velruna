@@ -168,9 +168,6 @@ func TestStartJobBatchPartialRefusal(t *testing.T) {
 	if strings.Contains(out.Hint, "started over a soft limit") {
 		t.Errorf("a refused row must not be reported as a start over a limit: %q", out.Hint)
 	}
-	if strings.Contains(out.Hint, "started over a soft limit") {
-		t.Errorf("a refused row must not be reported as a start over a limit: %q", out.Hint)
-	}
 }
 
 func TestNormalizeJobWait(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -361,6 +362,30 @@ func TestJobStartWritesStdout(t *testing.T) {
 	}
 	if !jobStartWritesStdout(jobStartResult{ID: "id1", State: "running"}, nil) {
 		t.Error("a successful start must write stdout")
+	}
+}
+
+// TestJobStartCanWait pins the wait decision: a known dead start is not polled
+// (it would stall for the never-started timeout), an unreadable one is.
+func TestJobStartCanWait(t *testing.T) {
+	tests := []struct {
+		name string
+		res  jobStartResult
+		err  error
+		want bool
+	}{
+		{"running", jobStartResult{State: "running", started: true}, nil, true},
+		{"gracious starting", jobStartResult{State: "starting"}, nil, true},
+		{"died before running", jobStartResult{State: "failed"}, nil, false},
+		{"outcome unreadable", jobStartResult{State: "failed", unknown: true}, nil, true},
+		{"start error", jobStartResult{State: "refused"}, errors.New("store down"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := jobStartCanWait(tt.res, tt.err); got != tt.want {
+				t.Errorf("jobStartCanWait = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -781,10 +806,19 @@ func TestWorkerCommandDoesNotInheritStdio(t *testing.T) {
 // what `--wait` polls for.
 func jobDedupStore(t *testing.T, mode ...string) string {
 	t.Helper()
+	url, _ := jobDedupStoreCounted(t, mode...)
+	return url
+}
+
+// jobDedupStoreCounted also reports how many GETs the stored job received, so a
+// test can wait until the CLI is really inside its poll loop.
+func jobDedupStoreCounted(t *testing.T, mode ...string) (string, *int32) {
+	t.Helper()
 	final := ""
 	if len(mode) > 0 {
 		final = mode[0]
 	}
+	var gets int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		// Fresh per request: the binary build can outlive a heartbeat baked in
@@ -811,6 +845,7 @@ func jobDedupStore(t *testing.T, mode ...string) string {
 				`"state":"running","limiter":"exec","host":"fake","heartbeat_at":"`+now+`",`+
 				`"heartbeat_interval":5,"created_at":"`+now+`"}}]}}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/velruna-jobs/_doc/existing-job":
+			atomic.AddInt32(&gets, 1)
 			switch final {
 			case "done":
 				_, _ = io.WriteString(w, `{"_index":"velruna-jobs","_id":"existing-job","found":true,"_source":{`+
@@ -833,7 +868,7 @@ func jobDedupStore(t *testing.T, mode ...string) string {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	return srv.URL
+	return srv.URL, &gets
 }
 
 type cliRun struct {
@@ -940,6 +975,9 @@ func TestJobStartWaitKeepsTheIDOnFailure(t *testing.T) {
 	if !strings.Contains(out.stdout, "wait failed") {
 		t.Errorf("stdout lacks the wait-failure warning: %s", out.stdout)
 	}
+	if !strings.Contains(out.stderr, "disappeared") {
+		t.Errorf("stderr does not say the job disappeared: %s", out.stderr)
+	}
 	if out.stderr == "" {
 		t.Error("stderr must carry the wait error")
 	}
@@ -948,15 +986,21 @@ func TestJobStartWaitKeepsTheIDOnFailure(t *testing.T) {
 // TestJobStartWaitInterruptKeepsTheJob pins the interrupt contract: SIGINT
 // stops the wait, prints the id and exits 130; the job is left running.
 func TestJobStartWaitInterruptKeepsTheJob(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Interrupt cannot be sent to a child process on Windows")
+	}
 	exe := cliTrimBinary(t)
 	dir := t.TempDir()
-	cmd := exec.Command(exe, "job", "start", "--wait", "--", "echo", "hi")
+	url, gets := jobDedupStoreCounted(t, "hang")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "job", "start", "--wait", "--", "echo", "hi")
 	cmd.Dir = dir
 	cmd.Env = childEnv([]string{
 		"HOME=" + dir,
 		"VELRUNA_CONF=",
 		"VELRUNA_ALLOW_PLAINTEXT=1",
-		"OPENSEARCH_URL=" + jobDedupStore(t, "hang"),
+		"OPENSEARCH_URL=" + url,
 		"OPENSEARCH_USER=testuser",
 		"OPENSEARCH_PASSWORD=testpw",
 	})
@@ -966,8 +1010,17 @@ func TestJobStartWaitInterruptKeepsTheJob(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
-	// The binary is already built; a second is enough to be inside the poll loop.
-	time.Sleep(time.Second)
+	// A GET of the stored job proves the CLI is inside its poll loop, i.e. the
+	// interrupt handler is installed: no sleep-based race.
+	deadline := time.Now().Add(10 * time.Second)
+	for atomic.LoadInt32(gets) == 0 {
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("the CLI never polled the job; stdout: %s; stderr: %s", stdout.String(), stderr.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err := cmd.Process.Signal(os.Interrupt); err != nil {
 		t.Fatalf("signal: %v", err)
 	}
