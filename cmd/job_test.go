@@ -335,6 +335,7 @@ func TestJobStartExitCodes(t *testing.T) {
 		{"dedup hit", jobStartResult{ID: "old", State: "running", started: true, Deduped: true, Busy: true}, nil, 2},
 		{"refused", jobStartResult{State: "refused"}, errors.New("store down"), 1},
 		{"worker died before running", jobStartResult{ID: "new", State: "failed"}, nil, 1},
+		{"unreadable outcome", jobStartResult{ID: "new", State: "unknown", unknown: true}, nil, 1},
 		{"exec failed after running was recorded", jobStartResult{ID: "new", State: "failed", started: true}, nil, 1},
 		{"quick command failed after running", jobStartResult{ID: "new", State: "failed", started: true, ExitCode: intPtr(7)}, nil, 0},
 		{"quick command done", jobStartResult{ID: "new", State: "done", started: true, ExitCode: intPtr(0)}, nil, 0},
@@ -377,7 +378,7 @@ func TestJobStartCanWait(t *testing.T) {
 		{"running", jobStartResult{State: "running", started: true}, nil, true},
 		{"gracious starting", jobStartResult{State: "starting"}, nil, true},
 		{"died before running", jobStartResult{State: "failed"}, nil, false},
-		{"outcome unreadable", jobStartResult{State: "failed", unknown: true}, nil, true},
+		{"outcome unreadable", jobStartResult{State: "unknown", unknown: true}, nil, true},
 		{"start error", jobStartResult{State: "refused"}, errors.New("store down"), false},
 	}
 	for _, tt := range tests {

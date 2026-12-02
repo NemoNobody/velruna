@@ -113,8 +113,9 @@ The start call returns when the worker has confirmed `running`, or after the
 start grace (`job_start_grace_ms`, default 500 ms) with a warning. It does not
 wait for the command to finish (see `--wait`). A worker that exits before
 writing `running` is reported as `failed` in the same call and exits 1 (see
-below). If the store read-back itself fails, the outcome is unknown: the
-command may have run, so `--wait` keeps polling and `job status` is the answer.
+below). If reading the worker's record fails after it exits, the outcome is
+unknown (`state: unknown`): the command may have run, so `--wait` keeps polling
+and `job status` is the answer.
 
 ### Exit status
 
@@ -125,7 +126,7 @@ outcomes instead of collapsing them into success/error:
 |---|---|---|
 | `0` | A new job was created. Normally the worker has already confirmed `running`; after a start-grace timeout the answer is `state: starting` with a warning, so read `state` | a result block containing `id: ...` |
 | `2` | **Busy**: the identical command is already active; nothing was started (without `--wait`, which exits with the job's own code instead) | a result block containing the existing `id: ...` |
-| `1` | The start failed: store unavailable, record not writable, a refusal, a worker that could not be spawned, a worker that died before running, or a command launch that failed and was observed | for a pre-spawn failure, empty (the reason is on stderr); when the record was created, a result block with the `id` and the `error:` line |
+| `1` | The start failed: store unavailable, record not writable, a refusal, a worker that could not be spawned, a worker that died before running, a command launch that failed and was observed, or an unreadable outcome (`state: unknown` — the command may have run) | for a pre-spawn failure, empty (the reason is on stderr); when the record was created, a result block with the `id` and the `error:` line |
 
 A command that starts and finishes quickly with a non-zero code is still a
 `0` start: the job was created and ran, so read `state` and `exit_code` rather
