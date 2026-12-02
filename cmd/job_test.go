@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"reflect"
 	"runtime"
 	"strings"
@@ -315,8 +316,9 @@ func TestStartJobForceBypassesDedup(t *testing.T) {
 	}
 }
 
-// TestJobStartExitCodes pins the process-status contract: only a real start is
-// 0, a dedup hit is 2 (busy), and a failure is 1. A wrapper script must be able
+// TestJobStartExitCodes pins the process-status contract: only a start that
+// reached the command is 0, a dedup hit is 2 (busy), and a worker that died
+// before writing `running` is 1 — nothing ran. A wrapper script must be able
 // to tell "already running" from "the store is down".
 func TestJobStartExitCodes(t *testing.T) {
 	tests := []struct {
@@ -325,9 +327,12 @@ func TestJobStartExitCodes(t *testing.T) {
 		err  error
 		want int
 	}{
-		{"created", jobStartResult{ID: "new", State: "running"}, nil, 0},
-		{"dedup hit", jobStartResult{ID: "old", State: "running", Deduped: true, Busy: true}, nil, 2},
+		{"created", jobStartResult{ID: "new", State: "running", Started: true}, nil, 0},
+		{"dedup hit", jobStartResult{ID: "old", State: "running", Started: true, Deduped: true, Busy: true}, nil, 2},
 		{"refused", jobStartResult{State: "refused"}, errors.New("store down"), 1},
+		{"worker died before running", jobStartResult{ID: "new", State: "failed"}, nil, 1},
+		{"quick command failed after running", jobStartResult{ID: "new", State: "failed", Started: true}, nil, 0},
+		{"quick command done", jobStartResult{ID: "new", State: "done", Started: true}, nil, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -350,6 +355,7 @@ func TestJobTerminalExitCode(t *testing.T) {
 	}{
 		{"done clean", &model.Job{State: model.JobDone, ExitCode: code(0)}, 0},
 		{"done without a code", &model.Job{State: model.JobDone}, 0},
+		{"done with a signal code", &model.Job{State: model.JobDone, ExitCode: code(-1)}, 1},
 		{"failed with a code", &model.Job{State: model.JobFailed, ExitCode: code(7)}, 7},
 		{"failed without a code", &model.Job{State: model.JobFailed}, 1},
 		{"failed by signal", &model.Job{State: model.JobFailed, ExitCode: code(-1)}, 1},
@@ -391,6 +397,18 @@ func TestAwaitJobTerminalFollowsTheJobToItsEnd(t *testing.T) {
 	}
 	if got := jobTerminalExitCode(j); got != 3 {
 		t.Errorf("wait exit code = %d, want 3", got)
+	}
+}
+
+// TestAwaitJobTerminalReportsAVanishedJob pins that a job removed mid-wait is
+// an honest error, not a silent hang: --wait must terminate even when gc won
+// the race.
+func TestAwaitJobTerminalReportsAVanishedJob(t *testing.T) {
+	api := newFakeJobAPI()
+	if _, err := awaitJobTerminal(context.Background(), api, "gone"); err == nil {
+		t.Fatal("awaitJobTerminal on a missing job must return an error")
+	} else if !strings.Contains(err.Error(), "disappeared") {
+		t.Errorf("error = %v, want the disappeared-job wording", err)
 	}
 }
 
@@ -740,16 +758,20 @@ func TestWorkerCommandDoesNotInheritStdio(t *testing.T) {
 
 // jobDedupStore answers just enough of the store for `job start` to reach the
 // idempotency check and find one active identical job. Nothing is ever created:
-// a dedup hit must stay a read-only answer.
-func jobDedupStore(t *testing.T) string {
+// a dedup hit must stay a read-only answer. The optional mode makes the stored
+// job answer GET as a terminal one ("done" or "failed" with exit 5), which is
+// what `--wait` polls for.
+func jobDedupStore(t *testing.T, mode ...string) string {
 	t.Helper()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	hit := `{"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_index":"velruna-jobs","_id":"existing-job",` +
-		`"_source":{"job_id":"existing-job","key_hash":"k","cwd":"/tmp","argv":["echo","hi"],` +
-		`"state":"running","limiter":"exec","host":"fake","heartbeat_at":"` + now + `",` +
-		`"heartbeat_interval":5,"created_at":"` + now + `"}}]}}`
+	final := ""
+	if len(mode) > 0 {
+		final = mode[0]
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		// Fresh per request: the binary build can outlive a heartbeat baked in
+		// at server startup, and a stale active job would not dedupe.
+		now := time.Now().UTC().Format(time.RFC3339Nano)
 		switch {
 		case r.Method == http.MethodHead:
 			w.WriteHeader(http.StatusOK)
@@ -766,7 +788,24 @@ func jobDedupStore(t *testing.T) string {
 		case strings.HasSuffix(r.URL.Path, "/_mapping"):
 			_, _ = io.WriteString(w, `{}`)
 		case r.Method == http.MethodPost && r.URL.Path == "/velruna-jobs/_search":
-			_, _ = io.WriteString(w, hit)
+			_, _ = io.WriteString(w, `{"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_index":"velruna-jobs","_id":"existing-job",`+
+				`"_source":{"job_id":"existing-job","key_hash":"k","cwd":"/tmp","argv":["echo","hi"],`+
+				`"state":"running","limiter":"exec","host":"fake","heartbeat_at":"`+now+`",`+
+				`"heartbeat_interval":5,"created_at":"`+now+`"}}]}}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/velruna-jobs/_doc/existing-job":
+			switch final {
+			case "done":
+				_, _ = io.WriteString(w, `{"_index":"velruna-jobs","_id":"existing-job","found":true,"_source":{`+
+					`"job_id":"existing-job","state":"done","limiter":"exec","host":"fake",`+
+					`"started_at":"`+now+`","created_at":"`+now+`","exit_code":0}}`)
+			case "failed":
+				_, _ = io.WriteString(w, `{"_index":"velruna-jobs","_id":"existing-job","found":true,"_source":{`+
+					`"job_id":"existing-job","state":"failed","limiter":"exec","host":"fake",`+
+					`"started_at":"`+now+`","created_at":"`+now+`","exit_code":5,"error":"exit status 5"}}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"found":false}`)
+			}
 		default:
 			_, _ = io.WriteString(w, `{}`)
 		}
@@ -775,27 +814,101 @@ func jobDedupStore(t *testing.T) string {
 	return srv.URL
 }
 
+type cliRun struct {
+	stdout string
+	stderr string
+	code   int
+}
+
+// runJobCLI runs the real binary with stdout and stderr kept apart: the tests
+// assert what a script sees on each stream, not a merged log.
+func runJobCLI(t *testing.T, fakeURL string, args ...string) cliRun {
+	t.Helper()
+	exe := cliTrimBinary(t)
+	dir := t.TempDir()
+	cmd := exec.Command(exe, args...)
+	cmd.Dir = dir
+	cmd.Env = childEnv([]string{
+		"HOME=" + dir,
+		"VELRUNA_CONF=",
+		"VELRUNA_ALLOW_PLAINTEXT=1",
+		"OPENSEARCH_URL=" + fakeURL,
+		"OPENSEARCH_USER=testuser",
+		"OPENSEARCH_PASSWORD=testpw",
+	})
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			t.Fatalf("run %v: %v", args, err)
+		}
+		code = ee.ExitCode()
+	}
+	return cliRun{stdout: stdout.String(), stderr: stderr.String(), code: code}
+}
+
 // TestJobStartDedupExitCodeOnRealProcess pins criterion 25 on the real binary:
-// a duplicate of an active job answers exit 2 with the existing id on stdout,
-// so a script can tell "busy" from "started" (0) and from "store down" (1).
+// a duplicate of an active job answers exit 2 with the existing id on stdout
+// (stderr stays empty), so a script can tell "busy" from "started" (0) and
+// from "store down" (1).
 func TestJobStartDedupExitCodeOnRealProcess(t *testing.T) {
-	out, code := runCLISubprocess(t, jobDedupStore(t), "job", "start", "--", "echo", "hi")
-	if code != 2 {
-		t.Fatalf("job start on an active duplicate exited %d, want 2; output: %s", code, out)
+	out := runJobCLI(t, jobDedupStore(t), "job", "start", "--", "echo", "hi")
+	if out.code != 2 {
+		t.Fatalf("job start on an active duplicate exited %d, want 2; stdout: %s; stderr: %s", out.code, out.stdout, out.stderr)
 	}
-	if !strings.Contains(out, "existing-job") {
-		t.Errorf("stdout does not carry the existing id: %s", out)
+	if !strings.Contains(out.stdout, "existing-job") {
+		t.Errorf("stdout does not carry the existing id: %s", out.stdout)
 	}
-	if !strings.Contains(out, "deduplicated") {
-		t.Errorf("stdout does not say the start was deduplicated: %s", out)
+	if !strings.Contains(out.stdout, "deduplicated") {
+		t.Errorf("stdout does not say the start was deduplicated: %s", out.stdout)
+	}
+	if out.stderr != "" {
+		t.Errorf("a busy answer must not write to stderr: %s", out.stderr)
 	}
 }
 
+// TestJobStartWaitOnDuplicate pins the --wait wiring end to end: the dedup hit
+// is waited out and the process exits with the existing job's own code.
+func TestJobStartWaitOnDuplicate(t *testing.T) {
+	t.Run("done exits 0", func(t *testing.T) {
+		out := runJobCLI(t, jobDedupStore(t, "done"), "job", "start", "--wait", "--", "echo", "hi")
+		if out.code != 0 {
+			t.Fatalf("exit = %d, want 0; stdout: %s; stderr: %s", out.code, out.stdout, out.stderr)
+		}
+		if !strings.Contains(out.stdout, "state: done") {
+			t.Errorf("stdout lacks the final state: %s", out.stdout)
+		}
+		if !strings.Contains(out.stdout, "waited for the already active job") {
+			t.Errorf("stdout does not say the existing job was waited out: %s", out.stdout)
+		}
+	})
+	t.Run("failed returns the job code", func(t *testing.T) {
+		out := runJobCLI(t, jobDedupStore(t, "failed"), "job", "start", "--wait", "--", "echo", "hi")
+		if out.code != 5 {
+			t.Fatalf("exit = %d, want the job's code 5; stdout: %s; stderr: %s", out.code, out.stdout, out.stderr)
+		}
+		if !strings.Contains(out.stdout, "exit_code: 5") {
+			t.Errorf("stdout lacks the job exit code: %s", out.stdout)
+		}
+	})
+}
+
 // TestJobStartFailureExitCodeOnRealProcess pins the other half of the split:
-// an unreachable store is a failure (1), never a busy answer.
+// an unreachable store is a failure (1) with nothing on stdout, never a busy
+// answer.
 func TestJobStartFailureExitCodeOnRealProcess(t *testing.T) {
-	out, code := runCLISubprocess(t, "http://127.0.0.1:9", "job", "start", "--", "echo", "hi")
-	if code != 1 {
-		t.Fatalf("job start against a dead store exited %d, want 1; output: %s", code, out)
+	out := runJobCLI(t, "http://127.0.0.1:9", "job", "start", "--", "echo", "hi")
+	if out.code != 1 {
+		t.Fatalf("job start against a dead store exited %d, want 1; stdout: %s; stderr: %s", out.code, out.stdout, out.stderr)
+	}
+	if out.stdout != "" {
+		t.Errorf("a failed start must not claim a result on stdout: %s", out.stdout)
+	}
+	if out.stderr == "" {
+		t.Error("a failed start must say why on stderr")
 	}
 }

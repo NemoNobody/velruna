@@ -23,7 +23,7 @@ type jobStartItemInput struct {
 	Cwd      string   `json:"cwd,omitempty" jsonschema:"working directory (default: the velruna server's directory; prefer an explicit absolute path)"`
 	Kind     string   `json:"kind,omitempty" jsonschema:"limiter class: exec (default) or fetch"`
 	TimeoutS int      `json:"timeout_s,omitempty" jsonschema:"kill the job after this many seconds (0 = the configured default)"`
-	Force    bool     `json:"force,omitempty" jsonschema:"start even when a soft concurrency limit is exceeded, and start a second copy of an already active command (reported as over_limit)"`
+	Force    bool     `json:"force,omitempty" jsonschema:"start even when a soft concurrency limit is exceeded, and start a second copy of an already active command (over_limit only when a limit was exceeded)"`
 }
 
 type jobStartInput struct {
@@ -132,17 +132,26 @@ func startJobBatch(ctx context.Context, api jobAPI, cfg *config.Config, reqs []j
 		out.Jobs = append(out.Jobs, res)
 	}
 	out.Count = len(out.Jobs)
-	switch {
-	case refused > 0:
-		out.Hint = fmt.Sprintf("%d of %d jobs were refused; each row carries its own error. "+
-			"Fix the cause (or pass force=true for a soft limit) and retry only the refused rows", refused, out.Count)
-	case busy > 0:
-		out.Hint = fmt.Sprintf("%d of %d commands are already active (busy=true, deduped=true); "+
-			"poll them with velruna_job_status or pass force=true to start another copy", busy, out.Count)
-	case over > 0:
-		out.Hint = "one or more jobs started over a soft limit; the rows are marked over_limit"
-	}
+	out.Hint = jobStartBatchHint(refused, busy, over, out.Count)
 	return out
+}
+
+// jobStartBatchHint names every non-clean outcome in the batch: a mixed answer
+// must not hide the busy rows behind the refused ones (or the other way round).
+func jobStartBatchHint(refused, busy, over, count int) string {
+	var parts []string
+	if refused > 0 {
+		parts = append(parts, fmt.Sprintf("%d of %d jobs were refused; each row carries its own error. "+
+			"Fix the cause (or pass force=true for a soft limit) and retry only the refused rows", refused, count))
+	}
+	if busy > 0 {
+		parts = append(parts, fmt.Sprintf("%d of %d commands are already active (busy=true, deduped=true); "+
+			"poll them with velruna_job_status or pass force=true to start another copy", busy, count))
+	}
+	if over > 0 {
+		parts = append(parts, fmt.Sprintf("%d of %d jobs started over a soft limit (over_limit=true)", over, count))
+	}
+	return strings.Join(parts, " ")
 }
 
 // normalizeJobWait rejects a wait budget the client cannot honour. The budget

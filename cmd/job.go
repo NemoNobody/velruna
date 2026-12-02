@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
 	"time"
 
@@ -134,7 +135,13 @@ type jobStartResult struct {
 	// Busy marks a dedup hit: the identical command is already active, so
 	// nothing was started. It is the script-facing spelling of "not an error,
 	// not a start" (CLI exit 2) and the MCP spelling of the same answer.
-	Busy     bool     `json:"busy,omitempty"`
+	Busy bool `json:"busy,omitempty"`
+	// Started reports that the worker wrote `running` (and therefore reached
+	// the command). A failed record without it died before anything ran.
+	Started bool `json:"started,omitempty"`
+	// Waited marks a --wait answer: the state and exit code are the job's final
+	// ones, not the state at start time.
+	Waited   bool     `json:"waited,omitempty"`
 	Masked   int      `json:"masked,omitempty"`
 	Warnings []string `json:"warnings,omitempty"`
 }
@@ -442,9 +449,14 @@ func awaitJobRunning(ctx context.Context, api jobAPI, id string, exited <-chan e
 // lost), so `job start --wait` can hand back the job's own outcome. A lost
 // record is reported as is instead of waiting for a pulse that will not come.
 func awaitJobTerminal(ctx context.Context, api jobAPI, id string) (*model.Job, error) {
+	ticker := time.NewTicker(jobStatusPoll)
+	defer ticker.Stop()
 	for {
 		j, err := api.GetJob(ctx, id)
 		if err != nil {
+			if errors.Is(err, client.ErrJobNotFound) {
+				return nil, fmt.Errorf("job %s disappeared while waiting (removed by gc?): %w", id, err)
+			}
 			return nil, fmt.Errorf("wait for job %s: %w", id, err)
 		}
 		state := j.EffectiveState(time.Now().UTC())
@@ -454,21 +466,25 @@ func awaitJobTerminal(ctx context.Context, api jobAPI, id string) (*model.Job, e
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("wait for job %s: %w", id, ctx.Err())
-		case <-time.After(jobStatusPoll):
+		case <-ticker.C:
 		}
 	}
 }
 
 // jobStartExitCode maps a start outcome to the process status. 0 is reserved
-// for "a job was really created": a dedup hit is 2 (busy — neither a start nor
-// a failure), and every real failure stays 1. The split lets a wrapper script
-// tell "already running" from "the store is down" without parsing output.
+// for "the command started": a dedup hit is 2 (busy — neither a start nor a
+// failure), a worker that died before writing `running` is 1 (nothing ran),
+// and every real failure stays 1. The split lets a wrapper script tell "already
+// running" from "the store is down" without parsing output.
 func jobStartExitCode(res jobStartResult, err error) int {
 	if err != nil {
 		return 1
 	}
 	if res.Deduped {
 		return 2
+	}
+	if res.State == string(model.JobFailed) && !res.Started {
+		return 1
 	}
 	return 0
 }
@@ -483,8 +499,13 @@ func jobTerminalExitCode(j *model.Job) int {
 	}
 	switch j.State {
 	case model.JobDone:
-		if j.ExitCode == nil || *j.ExitCode < 0 {
+		if j.ExitCode == nil {
 			return 0
+		}
+		// A process killed by a signal reports -1; a `done` record claiming
+		// that is a contradiction, and 0 would turn it into a success.
+		if *j.ExitCode < 0 {
+			return 1
 		}
 		if *j.ExitCode > 255 {
 			return 255
@@ -530,6 +551,7 @@ func jobStartResultOf(j *model.Job, now time.Time) jobStartResult {
 		Cwd:         j.Cwd,
 		ExitCode:    j.ExitCode,
 		Error:       j.Error,
+		Started:     j.StartedAt != nil,
 		Masked:      j.Masked,
 	}
 }
@@ -944,11 +966,14 @@ limits are soft; exceeding one refuses the start unless --force is passed, and
 the forced start is reported as over_limit. --force also starts a second copy
 of an already active command instead of returning the existing id.
 
-Exit status: 0 - a new job was created; 2 - busy (the identical command is
-already active, the id is printed, nothing was started); 1 - the start failed
-(store unavailable, refusal); --wait exits with the job's own code instead
-(0 for a clean done, 1 for failed/cancelled/lost, otherwise the job's exit
-code).
+Exit status: 0 - a new job was created and the command started (a command
+that finished quickly with a non-zero code still exits 0; read state and
+exit_code); 2 - busy (the identical command is already active, the id is
+printed, nothing was started); 1 - the start failed (store unavailable, a
+refusal, or a worker that died before running). With --wait the status is the
+job's own instead: its exit code, 0 for a clean done, 1 for cancelled/lost
+and for a failed job without a usable code. Ctrl-C stops the wait (exit 130)
+and leaves the job running.
 
 Put child flags after --, e.g. 'velruna job start -- go test ./...'.`,
 		Args: cobra.MinimumNArgs(1),
@@ -981,24 +1006,39 @@ Put child flags after --, e.g. 'velruna job start -- go test ./...'.`,
 			ctx := context.Background()
 			res, err := startJob(ctx, c, cfg, req, spawnJobProcess)
 			exitCode := jobStartExitCode(res, err)
-			if err == nil && jobFlags.startWait {
-				final, werr := awaitJobTerminal(ctx, c, res.ID)
-				if werr != nil {
+			writeResult := func() {
+				if jobFlags.startJSON {
+					if werr := writeJobJSON(os.Stdout, res); werr != nil {
+						fatalErr(werr)
+					}
+				} else if werr := writeJobStartResult(os.Stdout, res); werr != nil {
 					fatalErr(werr)
 				}
-				deduped := res.Deduped
+			}
+			if err == nil && jobFlags.startWait {
+				waitCtx, stop := signal.NotifyContext(ctx, os.Interrupt)
+				final, werr := awaitJobTerminal(waitCtx, c, res.ID)
+				stop()
+				if werr != nil {
+					// The job already exists: hiding its id behind a bare
+					// failure would invite the caller to start a duplicate.
+					res.Warnings = append(res.Warnings, "wait failed: "+werr.Error())
+					writeResult()
+					if errors.Is(werr, context.Canceled) {
+						_, _ = io.WriteString(os.Stderr, "wait interrupted; the job "+res.ID+" keeps running in the background\n")
+						os.Exit(130)
+					}
+					fatalErr(werr)
+				}
+				started := res
 				res = jobStartResultOf(final, time.Now().UTC())
-				res.Deduped = deduped
-				res.Busy = deduped
+				res.Deduped = started.Deduped
+				res.Waited = true
+				res.OverLimit = started.OverLimit
+				res.Warnings = started.Warnings
 				exitCode = jobTerminalExitCode(final)
 			}
-			if jobFlags.startJSON {
-				if werr := writeJobJSON(os.Stdout, res); werr != nil {
-					fatalErr(werr)
-				}
-			} else if werr := writeJobStartResult(os.Stdout, res); werr != nil {
-				fatalErr(werr)
-			}
+			writeResult()
 			if err != nil {
 				fatalErr(err)
 			}
@@ -1014,9 +1054,9 @@ Put child flags after --, e.g. 'velruna job start -- go test ./...'.`,
 	cmd.Flags().StringVar(&jobFlags.startCwd, "cwd", "",
 		"working directory of the command (default: current directory)")
 	cmd.Flags().BoolVar(&jobFlags.startForce, "force", false,
-		"start even when a soft concurrency limit is exceeded, and start a second copy of an already active command")
+		"start even when a soft concurrency limit is exceeded (over_limit only then), and start a second copy of an already active command")
 	cmd.Flags().BoolVar(&jobFlags.startWait, "wait", false,
-		"wait for the job to finish and exit with its own code (a busy answer waits for the active job)")
+		"wait until the job is terminal or turns lost, then exit with its own code (a busy answer waits for the active job)")
 	cmd.Flags().BoolVar(&jobFlags.startJSON, "json", false,
 		"print the result as JSON")
 	return cmd
@@ -1247,7 +1287,11 @@ func writeJobStartResult(w io.Writer, res jobStartResult) error {
 		fmt.Fprintf(&b, "cwd: %s\n", res.Cwd)
 	}
 	if res.Deduped {
-		b.WriteString("deduplicated: true (the same command is already active; nothing was started; use --wait or --force)\n")
+		if res.Waited {
+			b.WriteString("deduplicated: true (waited for the already active job; nothing new was started)\n")
+		} else {
+			b.WriteString("deduplicated: true (the same command is already active; nothing was started; use --wait or --force)\n")
+		}
 	}
 	if res.Masked > 0 {
 		noun := "entries"
