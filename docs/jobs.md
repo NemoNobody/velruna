@@ -122,22 +122,26 @@ outcomes instead of collapsing them into success/error:
 
 | Exit | Meaning | stdout |
 |---|---|---|
-| `0` | A new job was created and the worker reached the command (`running`) | its id |
-| `2` | **Busy**: the identical command is already active; nothing was started | the existing id |
-| `1` | The start failed: store unavailable, record not writable, a refusal, or a worker that died before running | usually empty; a result block (with the `id`) is printed when the record was created but the worker failed to start |
+| `0` | A new job was created. Normally the worker has already confirmed `running`; after a start-grace timeout the answer is `state: starting` with a warning, so read `state` | a result block containing `id: ...` |
+| `2` | **Busy**: the identical command is already active; nothing was started (without `--wait`, which exits with the job's own code instead) | a result block containing the existing `id: ...` |
+| `1` | The start failed: store unavailable, record not writable, a refusal, a worker that died before running, or an exec that failed | usually empty (the reason is on stderr); a result block with the `id` is printed when the record was created but the worker failed to start |
 
 A command that starts and finishes quickly with a non-zero code is still a
 `0` start: the job was created and ran, so read `state` and `exit_code` rather
-than treating `0` as "the command succeeded". The stdout column describes the
-text output; with `--json` it is the result object instead.
+than treating `0` as "the command succeeded". The same holds for an exec the
+worker could not start: when `running` was already recorded, the start answers
+`0` and the record turns `failed` moments later — use `--wait` or `job status`
+when you need a definite outcome. The stdout column describes the
+text output; with `--json` it is one result object instead (parse that, not the
+human block).
 
 `2` is the same "findings, not a failure" grammar as `workset check` (0 clean /
 2 findings / 1 error). It is deliberately not `75` (`EX_TEMPFAIL`, which invites
 a retry into the same active job) and not `1` (which would hide "busy" among real
 failures). With `--wait` the status is the job's own instead: its exit code,
 `0` for a clean done, `1` for cancelled/lost and for a failed job without a
-usable code (clamped to 1..255). Ctrl-C stops the wait with exit `130`; the job
-keeps running and its id is printed.
+usable code (clamped to 1..255). Ctrl-C or SIGTERM stops the wait with exit
+`130`; the job keeps running and its id is printed.
 
 ### Idempotency
 
@@ -313,7 +317,7 @@ the same process; the liveness check is the remaining guard.
 | Worker killed with SIGKILL | `running`, pulse stops | `lost`, no exit code | The command is in its own process group and may keep running orphaned. `cancel --force` cannot verify a dead pid and refuses; an administrator must remove the record |
 | Host reboot | `running` | `lost`; the command is gone | Same as above. The record still occupies a concurrency slot until removed |
 | Cancel against finish | Whichever terminal write lands first | `cancelled` if the flag was seen before `FinishJob`; otherwise `done`/`failed` | Check `exit_code` and `finished_at`; a forced cancel can win the race |
-| Duplicate start | The existing active row | `deduped: true` + `busy: true`, same id, CLI exit `2`, no new process or slot | `--wait` to get the result, `--force` to start a second copy; after the job is terminal a new start creates a new job |
+| Duplicate start | The existing active row | `deduped: true` + `busy: true`, same id, CLI exit `2` (without `--wait`), no new process or slot | `--wait` to get the result, `--force` to start a second copy; after the job is terminal a new start creates a new job |
 | Spawn fails | `failed` with `error: spawn: ...` | No command ran | Fix the executable or permissions and retry |
 | Log budget reached | Job state unaffected | `dropped_chars` > 0 | Raise `job_log_max_total_bytes` or read the earlier segment documents |
 

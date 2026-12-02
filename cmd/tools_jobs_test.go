@@ -114,6 +114,9 @@ func TestJobStartBatchHintComposesOutcomes(t *testing.T) {
 	if h := jobStartBatchHint(0, 1, 0, 1); !strings.Contains(h, "already active") {
 		t.Errorf("a busy-only batch must explain busy: %q", h)
 	}
+	if h := jobStartBatchHint(1, 0, 0, 1); strings.Contains(h, "started over") || !strings.Contains(h, "refused") {
+		t.Errorf("a single refusal must be described as a refusal only: %q", h)
+	}
 }
 
 func TestStartJobBatchPartialRefusal(t *testing.T) {
@@ -161,6 +164,12 @@ func TestStartJobBatchPartialRefusal(t *testing.T) {
 	}
 	if !strings.Contains(out.Hint, "refused") {
 		t.Errorf("hint = %q, want a partial-refusal hint", out.Hint)
+	}
+	if strings.Contains(out.Hint, "started over a soft limit") {
+		t.Errorf("a refused row must not be reported as a start over a limit: %q", out.Hint)
+	}
+	if strings.Contains(out.Hint, "started over a soft limit") {
+		t.Errorf("a refused row must not be reported as a start over a limit: %q", out.Hint)
 	}
 }
 

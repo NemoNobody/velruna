@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"reflect"
 	"runtime"
@@ -318,21 +319,24 @@ func TestStartJobForceBypassesDedup(t *testing.T) {
 
 // TestJobStartExitCodes pins the process-status contract: only a start that
 // reached the command is 0, a dedup hit is 2 (busy), and a worker that died
-// before writing `running` is 1 — nothing ran. A wrapper script must be able
-// to tell "already running" from "the store is down".
+// before running (or failed to exec) is 1 — nothing ran. A wrapper script must
+// be able to tell "already running" from "the store is down".
 func TestJobStartExitCodes(t *testing.T) {
+	intPtr := func(n int) *int { return &n }
 	tests := []struct {
 		name string
 		res  jobStartResult
 		err  error
 		want int
 	}{
-		{"created", jobStartResult{ID: "new", State: "running", Started: true}, nil, 0},
-		{"dedup hit", jobStartResult{ID: "old", State: "running", Started: true, Deduped: true, Busy: true}, nil, 2},
+		{"created", jobStartResult{ID: "new", State: "running", started: true}, nil, 0},
+		{"grace timeout, not confirmed", jobStartResult{ID: "new", State: "starting"}, nil, 0},
+		{"dedup hit", jobStartResult{ID: "old", State: "running", started: true, Deduped: true, Busy: true}, nil, 2},
 		{"refused", jobStartResult{State: "refused"}, errors.New("store down"), 1},
 		{"worker died before running", jobStartResult{ID: "new", State: "failed"}, nil, 1},
-		{"quick command failed after running", jobStartResult{ID: "new", State: "failed", Started: true}, nil, 0},
-		{"quick command done", jobStartResult{ID: "new", State: "done", Started: true}, nil, 0},
+		{"exec failed after running was recorded", jobStartResult{ID: "new", State: "failed", started: true}, nil, 1},
+		{"quick command failed after running", jobStartResult{ID: "new", State: "failed", started: true, ExitCode: intPtr(7)}, nil, 0},
+		{"quick command done", jobStartResult{ID: "new", State: "done", started: true, ExitCode: intPtr(0)}, nil, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -346,6 +350,20 @@ func TestJobStartExitCodes(t *testing.T) {
 // TestJobTerminalExitCode pins the --wait status: the job's own code, 0 for a
 // clean done, and 1 for anything that did not finish cleanly. A signal-killed
 // process reports -1 in Go and must not wrap os.Exit into a success.
+// TestJobStartWritesStdout pins the stream contract: a failure with no created
+// record must stay clean on stdout, while a created record keeps its id.
+func TestJobStartWritesStdout(t *testing.T) {
+	if jobStartWritesStdout(jobStartResult{State: "refused"}, errors.New("refused")) {
+		t.Error("a refusal without a record must not write stdout")
+	}
+	if !jobStartWritesStdout(jobStartResult{ID: "id1", State: "failed"}, errors.New("spawn")) {
+		t.Error("a created record must print its id even on a failed start")
+	}
+	if !jobStartWritesStdout(jobStartResult{ID: "id1", State: "running"}, nil) {
+		t.Error("a successful start must write stdout")
+	}
+}
+
 func TestJobTerminalExitCode(t *testing.T) {
 	code := func(n int) *int { return &n }
 	tests := []struct {
@@ -802,6 +820,10 @@ func jobDedupStore(t *testing.T, mode ...string) string {
 				_, _ = io.WriteString(w, `{"_index":"velruna-jobs","_id":"existing-job","found":true,"_source":{`+
 					`"job_id":"existing-job","state":"failed","limiter":"exec","host":"fake",`+
 					`"started_at":"`+now+`","created_at":"`+now+`","exit_code":5,"error":"exit status 5"}}`)
+			case "hang":
+				_, _ = io.WriteString(w, `{"_index":"velruna-jobs","_id":"existing-job","found":true,"_source":{`+
+					`"job_id":"existing-job","state":"running","limiter":"exec","host":"fake",`+
+					`"heartbeat_at":"`+now+`","heartbeat_interval":5,"created_at":"`+now+`"}}`)
 			default:
 				w.WriteHeader(http.StatusNotFound)
 				_, _ = io.WriteString(w, `{"found":false}`)
@@ -821,12 +843,15 @@ type cliRun struct {
 }
 
 // runJobCLI runs the real binary with stdout and stderr kept apart: the tests
-// assert what a script sees on each stream, not a merged log.
+// assert what a script sees on each stream, not a merged log. The context
+// budget turns a hung `--wait` into a named failure instead of a test timeout.
 func runJobCLI(t *testing.T, fakeURL string, args ...string) cliRun {
 	t.Helper()
 	exe := cliTrimBinary(t)
 	dir := t.TempDir()
-	cmd := exec.Command(exe, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Dir = dir
 	cmd.Env = childEnv([]string{
 		"HOME=" + dir,
@@ -842,6 +867,9 @@ func runJobCLI(t *testing.T, fakeURL string, args ...string) cliRun {
 	err := cmd.Run()
 	code := 0
 	if err != nil {
+		if ctx.Err() != nil {
+			t.Fatalf("run %v timed out; stdout: %s; stderr: %s", args, stdout.String(), stderr.String())
+		}
 		var ee *exec.ExitError
 		if !errors.As(err, &ee) {
 			t.Fatalf("run %v: %v", args, err)
@@ -895,6 +923,72 @@ func TestJobStartWaitOnDuplicate(t *testing.T) {
 			t.Errorf("stdout lacks the job exit code: %s", out.stdout)
 		}
 	})
+}
+
+// TestJobStartWaitKeepsTheIDOnFailure pins the A1 fix: when waiting fails, the
+// already created job's id is still printed (with a warning) and the exit is 1.
+func TestJobStartWaitKeepsTheIDOnFailure(t *testing.T) {
+	// No terminal mode: the search hit dedupes, then GET answers 404 — the job
+	// disappeared mid-wait.
+	out := runJobCLI(t, jobDedupStore(t), "job", "start", "--wait", "--", "echo", "hi")
+	if out.code != 1 {
+		t.Fatalf("exit = %d, want 1; stdout: %s; stderr: %s", out.code, out.stdout, out.stderr)
+	}
+	if !strings.Contains(out.stdout, "existing-job") {
+		t.Errorf("stdout lost the created id: %s", out.stdout)
+	}
+	if !strings.Contains(out.stdout, "wait failed") {
+		t.Errorf("stdout lacks the wait-failure warning: %s", out.stdout)
+	}
+	if out.stderr == "" {
+		t.Error("stderr must carry the wait error")
+	}
+}
+
+// TestJobStartWaitInterruptKeepsTheJob pins the interrupt contract: SIGINT
+// stops the wait, prints the id and exits 130; the job is left running.
+func TestJobStartWaitInterruptKeepsTheJob(t *testing.T) {
+	exe := cliTrimBinary(t)
+	dir := t.TempDir()
+	cmd := exec.Command(exe, "job", "start", "--wait", "--", "echo", "hi")
+	cmd.Dir = dir
+	cmd.Env = childEnv([]string{
+		"HOME=" + dir,
+		"VELRUNA_CONF=",
+		"VELRUNA_ALLOW_PLAINTEXT=1",
+		"OPENSEARCH_URL=" + jobDedupStore(t, "hang"),
+		"OPENSEARCH_USER=testuser",
+		"OPENSEARCH_PASSWORD=testpw",
+	})
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	// The binary is already built; a second is enough to be inside the poll loop.
+	time.Sleep(time.Second)
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatalf("signal: %v", err)
+	}
+	err := cmd.Wait()
+	code := 0
+	if err != nil {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			t.Fatalf("wait: %v", err)
+		}
+		code = ee.ExitCode()
+	}
+	if code != 130 {
+		t.Fatalf("exit = %d, want 130; stdout: %s; stderr: %s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "existing-job") {
+		t.Errorf("stdout lost the job id on interrupt: %s", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "keeps running") {
+		t.Errorf("stderr does not say the job keeps running: %s", stderr.String())
+	}
 }
 
 // TestJobStartFailureExitCodeOnRealProcess pins the other half of the split:
