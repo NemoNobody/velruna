@@ -758,6 +758,10 @@ func TestMigrateFactMovesArrayToJournal(t *testing.T) {
 	})
 
 	f := model.NewFact("k", "v3", "config", "p", "s", "")
+	// Pin the current value's timestamp: NewFact stamps time.Now(), and a test
+	// that reads the wall clock starts failing the day the month rolls over
+	// (it did: December sent this entry to a 2026.12 index).
+	f.ObservedAt = time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC)
 	f.History = []model.HistoryEntry{
 		{Value: "v1", ObservedAt: time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC), Source: "a"},
 		{Value: "v2", ObservedAt: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), Source: "b"},
