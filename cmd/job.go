@@ -52,6 +52,11 @@ const (
 
 	// jobStatusPoll is the wait poll interval.
 	jobStatusPoll = 250 * time.Millisecond
+
+	// jobWaitReadRetries is how many consecutive store read failures
+	// `--wait` tolerates before giving up: a long wait must survive a
+	// transient blip, but not a dead store.
+	jobWaitReadRetries = 5
 )
 
 // jobAPI is the slice of *client.Client the job commands use. Narrowing it
@@ -325,14 +330,15 @@ func startJob(ctx context.Context, api jobAPI, cfg *config.Config, req jobStartR
 			At:    time.Now().UTC(),
 		})
 		return jobStartResult{
-			ID:       id,
-			State:    string(model.JobFailed),
-			Kind:     string(kind),
-			Host:     host,
-			Cwd:      dir,
-			Masked:   maskedN,
-			Error:    "spawn: " + err.Error(),
-			Warnings: warnings,
+			ID:        id,
+			State:     string(model.JobFailed),
+			Kind:      string(kind),
+			Host:      host,
+			Cwd:       dir,
+			Masked:    maskedN,
+			Error:     "spawn: " + err.Error(),
+			OverLimit: over,
+			Warnings:  warnings,
 		}, fmt.Errorf("job start: spawn worker: %w", err)
 	}
 
@@ -462,17 +468,23 @@ func awaitJobRunning(ctx context.Context, api jobAPI, id string, exited <-chan e
 func awaitJobTerminal(ctx context.Context, api jobAPI, id string) (*model.Job, error) {
 	ticker := time.NewTicker(jobStatusPoll)
 	defer ticker.Stop()
+	failures := 0
 	for {
 		j, err := api.GetJob(ctx, id)
 		if err != nil {
 			if errors.Is(err, client.ErrJobNotFound) {
 				return nil, fmt.Errorf("job %s disappeared while waiting (removed by gc?): %w", id, err)
 			}
-			return nil, fmt.Errorf("job %s: %w", id, err)
-		}
-		state := j.EffectiveState(time.Now().UTC())
-		if model.TerminalJobState(state) || state == model.JobLost {
-			return j, nil
+			failures++
+			if failures >= jobWaitReadRetries {
+				return nil, fmt.Errorf("job %s: %w", id, err)
+			}
+		} else {
+			failures = 0
+			state := j.EffectiveState(time.Now().UTC())
+			if model.TerminalJobState(state) || state == model.JobLost {
+				return j, nil
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -1339,6 +1351,12 @@ func writeJobStartResult(w io.Writer, res jobStartResult) error {
 		} else {
 			b.WriteString("deduplicated: true (the same command is already active; nothing was started; use --wait or --force)\n")
 		}
+	}
+	if res.Waited {
+		b.WriteString("waited: true (the job reached a terminal state)\n")
+	}
+	if res.StoredState != "" && res.StoredState != res.State {
+		fmt.Fprintf(&b, "stored_state: %s\n", res.StoredState)
 	}
 	if res.Masked > 0 {
 		noun := "entries"
