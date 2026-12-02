@@ -5,6 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"runtime"
 	"strings"
@@ -261,11 +264,159 @@ func TestStartJobIdempotent(t *testing.T) {
 	if !res.Deduped {
 		t.Error("deduped = false, want true")
 	}
+	if !res.Busy {
+		t.Error("busy = false, want true for a dedup hit")
+	}
 	if res.ID != "existing-id" {
 		t.Errorf("id = %q, want existing-id", res.ID)
 	}
 	if *calls != 0 {
 		t.Errorf("spawn was called %d time(s) for an already active job", *calls)
+	}
+	if api.createdJobs != 0 {
+		t.Errorf("a dedup hit created %d job(s), want 0", api.createdJobs)
+	}
+}
+
+// TestStartJobForceBypassesDedup pins the AMEND-8 reading of --force: the word
+// that overrides a soft limit also overrides the idempotency check, so the
+// caller gets a second copy instead of the existing id.
+func TestStartJobForceBypassesDedup(t *testing.T) {
+	api := newFakeJobAPI()
+	api.runningOnGet = true
+	api.find = &model.Job{
+		ID:          "existing-id",
+		State:       model.JobRunning,
+		Limiter:     model.JobLimiterExec,
+		HeartbeatAt: time.Now().UTC(),
+		CreatedAt:   time.Now().Add(-time.Minute).UTC(),
+	}
+	spawn, calls := noSpawn(t)
+
+	res, err := startJob(context.Background(), api, testJobConfig(), jobStartRequest{
+		Argv:  []string{"go", "test", "./..."},
+		Cwd:   t.TempDir(),
+		Force: true,
+	}, spawn)
+	if err != nil {
+		t.Fatalf("forced start: %v", err)
+	}
+	if res.Deduped || res.Busy {
+		t.Errorf("forced start was deduplicated: %+v", res)
+	}
+	if res.ID == "" || res.ID == "existing-id" {
+		t.Errorf("id = %q, want a fresh id", res.ID)
+	}
+	if *calls != 1 {
+		t.Errorf("spawn called %d time(s), want 1", *calls)
+	}
+	if api.createdJobs != 1 {
+		t.Errorf("created %d job(s), want 1", api.createdJobs)
+	}
+}
+
+// TestJobStartExitCodes pins the process-status contract: only a real start is
+// 0, a dedup hit is 2 (busy), and a failure is 1. A wrapper script must be able
+// to tell "already running" from "the store is down".
+func TestJobStartExitCodes(t *testing.T) {
+	tests := []struct {
+		name string
+		res  jobStartResult
+		err  error
+		want int
+	}{
+		{"created", jobStartResult{ID: "new", State: "running"}, nil, 0},
+		{"dedup hit", jobStartResult{ID: "old", State: "running", Deduped: true, Busy: true}, nil, 2},
+		{"refused", jobStartResult{State: "refused"}, errors.New("store down"), 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := jobStartExitCode(tt.res, tt.err); got != tt.want {
+				t.Errorf("jobStartExitCode = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestJobTerminalExitCode pins the --wait status: the job's own code, 0 for a
+// clean done, and 1 for anything that did not finish cleanly. A signal-killed
+// process reports -1 in Go and must not wrap os.Exit into a success.
+func TestJobTerminalExitCode(t *testing.T) {
+	code := func(n int) *int { return &n }
+	tests := []struct {
+		name string
+		job  *model.Job
+		want int
+	}{
+		{"done clean", &model.Job{State: model.JobDone, ExitCode: code(0)}, 0},
+		{"done without a code", &model.Job{State: model.JobDone}, 0},
+		{"failed with a code", &model.Job{State: model.JobFailed, ExitCode: code(7)}, 7},
+		{"failed without a code", &model.Job{State: model.JobFailed}, 1},
+		{"failed by signal", &model.Job{State: model.JobFailed, ExitCode: code(-1)}, 1},
+		{"cancelled", &model.Job{State: model.JobCancelled, ExitCode: code(0)}, 1},
+		{"lost", &model.Job{State: model.JobLost}, 1},
+		{"nil record", nil, 1},
+		{"code over 255", &model.Job{State: model.JobFailed, ExitCode: code(300)}, 255},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := jobTerminalExitCode(tt.job); got != tt.want {
+				t.Errorf("jobTerminalExitCode = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestAwaitJobTerminalFollowsTheJobToItsEnd proves --wait polls instead of
+// reading one snapshot: the record turns done while the waiter is running.
+func TestAwaitJobTerminalFollowsTheJobToItsEnd(t *testing.T) {
+	api := newFakeJobAPI()
+	api.jobs["j1"] = &model.Job{ID: "j1", State: model.JobRunning, HeartbeatAt: time.Now().UTC()}
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		code := 3
+		api.mu.Lock()
+		api.jobs["j1"].State = model.JobFailed
+		api.jobs["j1"].ExitCode = &code
+		api.mu.Unlock()
+	}()
+
+	j, err := awaitJobTerminal(context.Background(), api, "j1")
+	if err != nil {
+		t.Fatalf("awaitJobTerminal: %v", err)
+	}
+	if j.State != model.JobFailed {
+		t.Errorf("state = %q, want failed", j.State)
+	}
+	if got := jobTerminalExitCode(j); got != 3 {
+		t.Errorf("wait exit code = %d, want 3", got)
+	}
+}
+
+// TestAwaitJobTerminalStopsOnLost pins that a job whose pulse stopped is not
+// waited for forever: it never finishes, and the shell must get an answer.
+func TestAwaitJobTerminalStopsOnLost(t *testing.T) {
+	api := newFakeJobAPI()
+	api.jobs["j2"] = &model.Job{
+		ID:                "j2",
+		State:             model.JobRunning,
+		HeartbeatInterval: 5,
+		HeartbeatAt:       time.Now().Add(-time.Minute).UTC(),
+	}
+	started := time.Now()
+	j, err := awaitJobTerminal(context.Background(), api, "j2")
+	if err != nil {
+		t.Fatalf("awaitJobTerminal: %v", err)
+	}
+	if j.State != model.JobRunning {
+		t.Errorf("stored state = %q, want running (lost is derived)", j.State)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Errorf("waited %s for a lost job, want an immediate answer", elapsed)
+	}
+	if got := jobTerminalExitCode(j); got != 1 {
+		t.Errorf("lost exit code = %d, want 1", got)
 	}
 }
 
@@ -584,5 +735,67 @@ func TestWorkerCommandDoesNotInheritStdio(t *testing.T) {
 		if !v.IsValid() || !v.Bool() {
 			t.Error("the worker must be detached into its own session on unix")
 		}
+	}
+}
+
+// jobDedupStore answers just enough of the store for `job start` to reach the
+// idempotency check and find one active identical job. Nothing is ever created:
+// a dedup hit must stay a read-only answer.
+func jobDedupStore(t *testing.T) string {
+	t.Helper()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	hit := `{"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_index":"velruna-jobs","_id":"existing-job",` +
+		`"_source":{"job_id":"existing-job","key_hash":"k","cwd":"/tmp","argv":["echo","hi"],` +
+		`"state":"running","limiter":"exec","host":"fake","heartbeat_at":"` + now + `",` +
+		`"heartbeat_interval":5,"created_at":"` + now + `"}}]}}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodHead:
+			w.WriteHeader(http.StatusOK)
+		case r.URL.Path == "/_security/authinfo":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"status":404}`)
+		case strings.HasPrefix(r.URL.Path, "/_ingest/pipeline/"):
+			if r.Method == http.MethodGet {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"status":404}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"acknowledged":true}`)
+		case strings.HasSuffix(r.URL.Path, "/_mapping"):
+			_, _ = io.WriteString(w, `{}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/velruna-jobs/_search":
+			_, _ = io.WriteString(w, hit)
+		default:
+			_, _ = io.WriteString(w, `{}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// TestJobStartDedupExitCodeOnRealProcess pins criterion 25 on the real binary:
+// a duplicate of an active job answers exit 2 with the existing id on stdout,
+// so a script can tell "busy" from "started" (0) and from "store down" (1).
+func TestJobStartDedupExitCodeOnRealProcess(t *testing.T) {
+	out, code := runCLISubprocess(t, jobDedupStore(t), "job", "start", "--", "echo", "hi")
+	if code != 2 {
+		t.Fatalf("job start on an active duplicate exited %d, want 2; output: %s", code, out)
+	}
+	if !strings.Contains(out, "existing-job") {
+		t.Errorf("stdout does not carry the existing id: %s", out)
+	}
+	if !strings.Contains(out, "deduplicated") {
+		t.Errorf("stdout does not say the start was deduplicated: %s", out)
+	}
+}
+
+// TestJobStartFailureExitCodeOnRealProcess pins the other half of the split:
+// an unreachable store is a failure (1), never a busy answer.
+func TestJobStartFailureExitCodeOnRealProcess(t *testing.T) {
+	out, code := runCLISubprocess(t, "http://127.0.0.1:9", "job", "start", "--", "echo", "hi")
+	if code != 1 {
+		t.Fatalf("job start against a dead store exited %d, want 1; output: %s", code, out)
 	}
 }

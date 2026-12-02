@@ -69,6 +69,7 @@ var jobFlags struct {
 	startTimeout time.Duration
 	startCwd     string
 	startForce   bool
+	startWait    bool
 	startJSON    bool
 
 	statusAll  bool
@@ -120,18 +121,22 @@ type jobStartRequest struct {
 // jobStartResult is the per-task answer. A batch keeps one of these per task,
 // so a partial refusal is visible instead of being folded into one status.
 type jobStartResult struct {
-	ID          string   `json:"id,omitempty"`
-	State       string   `json:"state"`
-	StoredState string   `json:"stored_state,omitempty"`
-	Kind        string   `json:"kind,omitempty"`
-	Host        string   `json:"host,omitempty"`
-	Cwd         string   `json:"cwd,omitempty"`
-	ExitCode    *int     `json:"exit_code,omitempty"`
-	Error       string   `json:"error,omitempty"`
-	OverLimit   bool     `json:"over_limit,omitempty"`
-	Deduped     bool     `json:"deduped,omitempty"`
-	Masked      int      `json:"masked,omitempty"`
-	Warnings    []string `json:"warnings,omitempty"`
+	ID          string `json:"id,omitempty"`
+	State       string `json:"state"`
+	StoredState string `json:"stored_state,omitempty"`
+	Kind        string `json:"kind,omitempty"`
+	Host        string `json:"host,omitempty"`
+	Cwd         string `json:"cwd,omitempty"`
+	ExitCode    *int   `json:"exit_code,omitempty"`
+	Error       string `json:"error,omitempty"`
+	OverLimit   bool   `json:"over_limit,omitempty"`
+	Deduped     bool   `json:"deduped,omitempty"`
+	// Busy marks a dedup hit: the identical command is already active, so
+	// nothing was started. It is the script-facing spelling of "not an error,
+	// not a start" (CLI exit 2) and the MCP spelling of the same answer.
+	Busy     bool     `json:"busy,omitempty"`
+	Masked   int      `json:"masked,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // jobLimitError is a refusal, not a store failure: the limits are soft, and
@@ -223,15 +228,18 @@ func startJob(ctx context.Context, api jobAPI, cfg *config.Config, req jobStartR
 	}
 
 	// Idempotency first: an already active identical command is an answer,
-	// not an error, and it must not consume another limit slot.
+	// not an error, and it must not consume another limit slot. --force is the
+	// documented "I know what I am doing" word, so it overrides the dedup too:
+	// the caller asked for a second copy, not for the existing id.
 	existing, err := api.FindActiveJobByKey(ctx, key)
 	if err != nil {
 		return jobStartResult{State: "refused"}, fmt.Errorf("job start: %w", err)
 	}
 	now := time.Now().UTC()
-	if existing != nil {
+	if existing != nil && !req.Force {
 		res := jobStartResultOf(existing, now)
 		res.Deduped = true
+		res.Busy = true
 		return res, nil
 	}
 
@@ -427,6 +435,71 @@ func awaitJobRunning(ctx context.Context, api jobAPI, id string, exited <-chan e
 					Warnings: []string{"worker has not confirmed running yet; check job status"}}
 			}
 		}
+	}
+}
+
+// awaitJobTerminal blocks until the record reaches a terminal state (or turns
+// lost), so `job start --wait` can hand back the job's own outcome. A lost
+// record is reported as is instead of waiting for a pulse that will not come.
+func awaitJobTerminal(ctx context.Context, api jobAPI, id string) (*model.Job, error) {
+	for {
+		j, err := api.GetJob(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("wait for job %s: %w", id, err)
+		}
+		state := j.EffectiveState(time.Now().UTC())
+		if model.TerminalJobState(state) || state == model.JobLost {
+			return j, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("wait for job %s: %w", id, ctx.Err())
+		case <-time.After(jobStatusPoll):
+		}
+	}
+}
+
+// jobStartExitCode maps a start outcome to the process status. 0 is reserved
+// for "a job was really created": a dedup hit is 2 (busy — neither a start nor
+// a failure), and every real failure stays 1. The split lets a wrapper script
+// tell "already running" from "the store is down" without parsing output.
+func jobStartExitCode(res jobStartResult, err error) int {
+	if err != nil {
+		return 1
+	}
+	if res.Deduped {
+		return 2
+	}
+	return 0
+}
+
+// jobTerminalExitCode is the `--wait` status: the job's own exit code when it
+// has one, 0 for a clean done, and 1 for failed/cancelled/lost. The code is
+// clamped to 1..255 so os.Exit cannot wrap it into a "success" (a process
+// killed by a signal reports -1); a failed job never reports 0.
+func jobTerminalExitCode(j *model.Job) int {
+	if j == nil {
+		return 1
+	}
+	switch j.State {
+	case model.JobDone:
+		if j.ExitCode == nil || *j.ExitCode < 0 {
+			return 0
+		}
+		if *j.ExitCode > 255 {
+			return 255
+		}
+		return *j.ExitCode
+	case model.JobFailed:
+		if j.ExitCode == nil || *j.ExitCode < 1 {
+			return 1
+		}
+		if *j.ExitCode > 255 {
+			return 255
+		}
+		return *j.ExitCode
+	default:
+		return 1
 	}
 }
 
@@ -866,9 +939,16 @@ before the worker is spawned, so a store that does not accept writes refuses
 the start instead of letting an unobservable command run.
 
 The same command from the same (symlink-resolved) directory is idempotent
-while it is active: the existing job id is returned. Concurrency limits are
-soft; exceeding one refuses the start unless --force is passed, and the forced
-start is reported as over_limit.
+while it is active: the existing job id is returned and marked busy. Concurrency
+limits are soft; exceeding one refuses the start unless --force is passed, and
+the forced start is reported as over_limit. --force also starts a second copy
+of an already active command instead of returning the existing id.
+
+Exit status: 0 - a new job was created; 2 - busy (the identical command is
+already active, the id is printed, nothing was started); 1 - the start failed
+(store unavailable, refusal); --wait exits with the job's own code instead
+(0 for a clean done, 1 for failed/cancelled/lost, otherwise the job's exit
+code).
 
 Put child flags after --, e.g. 'velruna job start -- go test ./...'.`,
 		Args: cobra.MinimumNArgs(1),
@@ -898,7 +978,20 @@ Put child flags after --, e.g. 'velruna job start -- go test ./...'.`,
 				TimeoutSeconds: int(jobFlags.startTimeout / time.Second),
 				Force:          jobFlags.startForce,
 			}
-			res, err := startJob(context.Background(), c, cfg, req, spawnJobProcess)
+			ctx := context.Background()
+			res, err := startJob(ctx, c, cfg, req, spawnJobProcess)
+			exitCode := jobStartExitCode(res, err)
+			if err == nil && jobFlags.startWait {
+				final, werr := awaitJobTerminal(ctx, c, res.ID)
+				if werr != nil {
+					fatalErr(werr)
+				}
+				deduped := res.Deduped
+				res = jobStartResultOf(final, time.Now().UTC())
+				res.Deduped = deduped
+				res.Busy = deduped
+				exitCode = jobTerminalExitCode(final)
+			}
 			if jobFlags.startJSON {
 				if werr := writeJobJSON(os.Stdout, res); werr != nil {
 					fatalErr(werr)
@@ -909,6 +1002,9 @@ Put child flags after --, e.g. 'velruna job start -- go test ./...'.`,
 			if err != nil {
 				fatalErr(err)
 			}
+			if exitCode != 0 {
+				os.Exit(exitCode)
+			}
 		},
 	}
 	cmd.Flags().StringVar(&jobFlags.startKind, "kind", string(model.JobLimiterExec),
@@ -918,7 +1014,9 @@ Put child flags after --, e.g. 'velruna job start -- go test ./...'.`,
 	cmd.Flags().StringVar(&jobFlags.startCwd, "cwd", "",
 		"working directory of the command (default: current directory)")
 	cmd.Flags().BoolVar(&jobFlags.startForce, "force", false,
-		"start even when a soft concurrency limit is exceeded (reported as over_limit)")
+		"start even when a soft concurrency limit is exceeded, and start a second copy of an already active command")
+	cmd.Flags().BoolVar(&jobFlags.startWait, "wait", false,
+		"wait for the job to finish and exit with its own code (a busy answer waits for the active job)")
 	cmd.Flags().BoolVar(&jobFlags.startJSON, "json", false,
 		"print the result as JSON")
 	return cmd
@@ -1149,7 +1247,7 @@ func writeJobStartResult(w io.Writer, res jobStartResult) error {
 		fmt.Fprintf(&b, "cwd: %s\n", res.Cwd)
 	}
 	if res.Deduped {
-		b.WriteString("deduplicated: true (the same command is already active; nothing was started)\n")
+		b.WriteString("deduplicated: true (the same command is already active; nothing was started; use --wait or --force)\n")
 	}
 	if res.Masked > 0 {
 		noun := "entries"
