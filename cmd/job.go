@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 
@@ -1137,41 +1136,39 @@ func writeJobJSON(w io.Writer, v interface{}) error {
 func writeJobStartResult(w io.Writer, res jobStartResult) error {
 	var b strings.Builder
 	if res.ID != "" {
-		b.WriteString("id: " + res.ID + "\n")
+		fmt.Fprintf(&b, "id: %s\n", res.ID)
 	}
-	b.WriteString("state: " + res.State + "\n")
+	fmt.Fprintf(&b, "state: %s\n", res.State)
 	if res.Kind != "" {
-		b.WriteString("kind: " + res.Kind + "\n")
+		fmt.Fprintf(&b, "kind: %s\n", res.Kind)
 	}
 	if res.Host != "" {
-		b.WriteString("host: " + res.Host + "\n")
+		fmt.Fprintf(&b, "host: %s\n", res.Host)
 	}
 	if res.Cwd != "" {
-		b.WriteString("cwd: " + res.Cwd + "\n")
+		fmt.Fprintf(&b, "cwd: %s\n", res.Cwd)
 	}
 	if res.Deduped {
 		b.WriteString("deduplicated: true (the same command is already active; nothing was started)\n")
 	}
 	if res.Masked > 0 {
-		b.WriteString("masked: " + strconv.Itoa(res.Masked) + " argv entr")
+		noun := "entries"
 		if res.Masked == 1 {
-			b.WriteString("y")
-		} else {
-			b.WriteString("ies")
+			noun = "entry"
 		}
-		b.WriteString(" redacted (the stored command line is not re-runnable)\n")
+		fmt.Fprintf(&b, "masked: %d argv %s redacted (the stored command line is not re-runnable)\n", res.Masked, noun)
 	}
 	if res.OverLimit {
 		b.WriteString("over_limit: true\n")
 	}
 	for _, warning := range res.Warnings {
-		b.WriteString("warning: " + warning + "\n")
+		fmt.Fprintf(&b, "warning: %s\n", warning)
 	}
 	if res.Error != "" {
-		b.WriteString("error: " + res.Error + "\n")
+		fmt.Fprintf(&b, "error: %s\n", res.Error)
 	}
 	if res.ExitCode != nil {
-		b.WriteString("exit_code: " + strconv.Itoa(*res.ExitCode) + "\n")
+		fmt.Fprintf(&b, "exit_code: %d\n", *res.ExitCode)
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
@@ -1187,56 +1184,57 @@ func writeJobStatuses(w io.Writer, views []jobStatusView) error {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		b.WriteString("id: " + v.ID + "\n")
-		b.WriteString("state: " + v.State)
+		fmt.Fprintf(&b, "id: %s\n", v.ID)
+		b.WriteString("state: ")
+		b.WriteString(v.State)
 		if v.StoredState != "" && v.StoredState != v.State {
-			b.WriteString(" (stored: " + v.StoredState + ")")
+			fmt.Fprintf(&b, " (stored: %s)", v.StoredState)
 		}
 		b.WriteByte('\n')
 		if v.Kind != "" || v.Host != "" {
-			b.WriteString("kind: " + v.Kind)
+			b.WriteString("kind: ")
+			b.WriteString(v.Kind)
 			if v.Host != "" {
-				b.WriteString("  host: " + v.Host)
+				b.WriteString("  host: ")
+				b.WriteString(v.Host)
 			}
 			b.WriteByte('\n')
 		}
 		if v.Cwd != "" {
-			b.WriteString("cwd: " + v.Cwd + "\n")
+			fmt.Fprintf(&b, "cwd: %s\n", v.Cwd)
 		}
 		if len(v.Argv) > 0 {
-			b.WriteString("command: " + strings.Join(v.Argv, " ") + "\n")
+			fmt.Fprintf(&b, "command: %s\n", strings.Join(v.Argv, " "))
 		}
 		if v.NoPulse {
 			b.WriteString("heartbeat: no pulse yet\n")
 		} else if v.HeartbeatAgeS != nil {
-			b.WriteString("heartbeat: " + (time.Duration(*v.HeartbeatAgeS) * time.Second).String() + " ago\n")
+			fmt.Fprintf(&b, "heartbeat: %s ago\n", (time.Duration(*v.HeartbeatAgeS) * time.Second).String())
 		}
 		if v.State == string(model.JobLost) {
 			age := "an unknown time"
 			if v.HeartbeatAgeS != nil {
 				age = (time.Duration(*v.HeartbeatAgeS) * time.Second).String()
 			}
-			b.WriteString("pulse not refreshed for " + age + "; the worker may be gone\n")
+			fmt.Fprintf(&b, "pulse not refreshed for %s; the worker may be gone\n", age)
 		}
 		if v.StartedAt != "" {
-			b.WriteString("started: " + v.StartedAt + "\n")
+			fmt.Fprintf(&b, "started: %s\n", v.StartedAt)
 		}
 		if v.FinishedAt != "" {
-			b.WriteString("finished: " + v.FinishedAt + "\n")
+			fmt.Fprintf(&b, "finished: %s\n", v.FinishedAt)
 		}
 		if v.ExitCode != nil {
-			b.WriteString("exit_code: " + strconv.Itoa(*v.ExitCode) + "\n")
+			fmt.Fprintf(&b, "exit_code: %d\n", *v.ExitCode)
 		}
 		if v.DocHash != "" {
-			b.WriteString("doc_hash: " + v.DocHash + "\n")
+			fmt.Fprintf(&b, "doc_hash: %s\n", v.DocHash)
 		}
 		if v.DroppedChars > 0 {
-			b.WriteString("dropped_chars: " + strconv.FormatInt(v.DroppedChars, 10) +
-				" (the log hit its size cap)\n")
+			fmt.Fprintf(&b, "dropped_chars: %d (the log hit its size cap)\n", v.DroppedChars)
 		}
 		if v.StreamErrors > 0 {
-			b.WriteString("stream_errors: " + strconv.Itoa(v.StreamErrors) +
-				" (live chunks the store rejected; the log has gaps)\n")
+			fmt.Fprintf(&b, "stream_errors: %d (live chunks the store rejected; the log has gaps)\n", v.StreamErrors)
 		}
 		if v.LogTruncated {
 			b.WriteString("log_truncated: true (consolidation kept the head and tail, dropped the middle)\n")
@@ -1245,7 +1243,7 @@ func writeJobStatuses(w io.Writer, views []jobStatusView) error {
 			b.WriteString("cancel_requested: true\n")
 		}
 		if v.Error != "" {
-			b.WriteString("error: " + v.Error + "\n")
+			fmt.Fprintf(&b, "error: %s\n", v.Error)
 		}
 	}
 	_, err := io.WriteString(w, b.String())

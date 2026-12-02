@@ -743,23 +743,23 @@ func printWorksetExpansion(w io.Writer, root *model.Workset, depth int, withFact
 				}
 				child, err := load(e.WorksetID)
 				if errors.Is(err, client.ErrWorksetNotFound) {
-					b.WriteString(indent + "child: " + displaySafe(e.WorksetID, false) + " (missing)\n")
+					fmt.Fprintf(&b, "%schild: %s (missing)\n", indent, displaySafe(e.WorksetID, false))
 					continue
 				}
 				if err != nil {
 					return err
 				}
 				if visited[child.ID] {
-					b.WriteString(indent + "child: " + displaySafe(child.Name, false) + " (already shown: cycle or shared child)\n")
+					fmt.Fprintf(&b, "%schild: %s (already shown: cycle or shared child)\n", indent, displaySafe(child.Name, false))
 					continue
 				}
 				visited[child.ID] = true
-				b.WriteString(indent + "child: " + displaySafe(child.Name, false) + "  project: " + displaySafe(child.Project, false) +
-					"  id: " + displaySafe(child.ID, false) + "  entries: " + strconv.Itoa(len(child.Entries)) + "  phases: " +
-					worksetPhaseCounts(child.Entries) + "\n")
+				fmt.Fprintf(&b, "%schild: %s  project: %s  id: %s  entries: %d  phases: %s\n",
+					indent, displaySafe(child.Name, false), displaySafe(child.Project, false),
+					displaySafe(child.ID, false), len(child.Entries), worksetPhaseCounts(child.Entries))
 				if withFacts {
 					for _, fe := range child.Entries {
-						b.WriteString(indent + "    " + displaySafe(worksetRefLabel(fe), false) + " " + string(fe.Phase) + "\n")
+						fmt.Fprintf(&b, "%s    %s %s\n", indent, displaySafe(worksetRefLabel(fe), false), fe.Phase)
 					}
 				}
 				next = append(next, child)
