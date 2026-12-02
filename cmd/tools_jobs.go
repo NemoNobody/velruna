@@ -23,7 +23,7 @@ type jobStartItemInput struct {
 	Cwd      string   `json:"cwd,omitempty" jsonschema:"working directory (default: the velruna server's directory; prefer an explicit absolute path)"`
 	Kind     string   `json:"kind,omitempty" jsonschema:"limiter class: exec (default) or fetch"`
 	TimeoutS int      `json:"timeout_s,omitempty" jsonschema:"kill the job after this many seconds (0 = the configured default)"`
-	Force    bool     `json:"force,omitempty" jsonschema:"start even when a soft concurrency limit is exceeded (reported as over_limit)"`
+	Force    bool     `json:"force,omitempty" jsonschema:"start even when a soft concurrency limit is exceeded, and start a second copy of an already active command (reported as over_limit)"`
 }
 
 type jobStartInput struct {
@@ -31,7 +31,7 @@ type jobStartInput struct {
 	Cwd      string              `json:"cwd,omitempty" jsonschema:"working directory for the single command"`
 	Kind     string              `json:"kind,omitempty" jsonschema:"limiter class for the single command: exec (default) or fetch"`
 	TimeoutS int                 `json:"timeout_s,omitempty" jsonschema:"timeout for the single command, in seconds (0 = default)"`
-	Force    bool                `json:"force,omitempty" jsonschema:"force the single command past a soft limit"`
+	Force    bool                `json:"force,omitempty" jsonschema:"force the single command past a soft limit and start a second copy of an already active command"`
 	Jobs     []jobStartItemInput `json:"jobs,omitempty" jsonschema:"a batch of commands; each item is answered separately, including refusals (do not mix with argv)"`
 }
 
@@ -111,6 +111,7 @@ func startJobBatch(ctx context.Context, api jobAPI, cfg *config.Config, reqs []j
 	out := jobStartOutput{Jobs: make([]jobStartResult, 0, len(reqs))}
 	refused := 0
 	over := 0
+	busy := 0
 	for _, req := range reqs {
 		res, err := startJob(ctx, api, cfg, req, spawn)
 		if err != nil {
@@ -125,6 +126,9 @@ func startJobBatch(ctx context.Context, api jobAPI, cfg *config.Config, reqs []j
 		if res.OverLimit {
 			over++
 		}
+		if res.Busy {
+			busy++
+		}
 		out.Jobs = append(out.Jobs, res)
 	}
 	out.Count = len(out.Jobs)
@@ -132,6 +136,9 @@ func startJobBatch(ctx context.Context, api jobAPI, cfg *config.Config, reqs []j
 	case refused > 0:
 		out.Hint = fmt.Sprintf("%d of %d jobs were refused; each row carries its own error. "+
 			"Fix the cause (or pass force=true for a soft limit) and retry only the refused rows", refused, out.Count)
+	case busy > 0:
+		out.Hint = fmt.Sprintf("%d of %d commands are already active (busy=true, deduped=true); "+
+			"poll them with velruna_job_status or pass force=true to start another copy", busy, out.Count)
 	case over > 0:
 		out.Hint = "one or more jobs started over a soft limit; the rows are marked over_limit"
 	}
@@ -273,12 +280,15 @@ func registerJobTools(srv *mcp.Server, s *mcpServer) {
 		Name: "velruna_job_start",
 		Description: "Start one command (argv) or a batch (jobs[]) as detached jobs " +
 			"recorded in the store. Returns one row per command with {id, state, " +
-			"exit_code?, error?, over_limit?, deduped?, masked?}. A batch never hides " +
+			"exit_code?, error?, over_limit?, deduped?, busy?, masked?}. A batch never hides " +
 			"a partial refusal: the refused rows carry their own error while the rest " +
 			"start. The same command from the same directory is idempotent while it " +
-			"is active (deduped=true, no new process). Soft concurrency limits " +
+			"is active: that row is a SUCCESS with deduped=true and busy=true (nothing " +
+			"was started), and the top-level hint says so — poll it instead of retrying. " +
+			"Soft concurrency limits " +
 			"(job_max_exec/fetch/total, fetch per host) refuse the start unless " +
-			"force=true; a forced start is marked over_limit. Secret-shaped argv " +
+			"force=true, which also starts a second copy of an active command; a forced " +
+			"start is marked over_limit. Secret-shaped argv " +
 			"entries are stored masked (paths and host names stay readable); raw " +
 			"argv travels to the worker over a pipe. The store is written and read " +
 			"back before the command starts, so an unwritable store refuses the job " +

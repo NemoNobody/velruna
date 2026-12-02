@@ -18,6 +18,7 @@ repeated, start it again.
 
 ```bash
 velruna job start --cwd /srv/app --timeout 20m -- go test ./...
+velruna job start --wait -- go test ./...   # exit status = the job's own
 velruna job status
 velruna job status <job-id> --wait 30s
 velruna job log <job-id> --grep FAIL --lines 40
@@ -103,21 +104,42 @@ sandbox.
 | `--cwd PATH` | Working directory; default: the caller's current directory. It is resolved to an absolute, symlink-free path and must exist |
 | `--kind exec\|fetch` | Limiter class only, not behavior (default `exec`) |
 | `--timeout DURATION` | Kill the job after this long. The flag defaults to 30m; `--timeout 0` uses the configured default (`job_timeout_minutes`, 30m) |
-| `--force` | Start even when a soft concurrency limit is exceeded; the record keeps `over_limit: true` |
+| `--force` | Start even when a soft concurrency limit is exceeded (the record keeps `over_limit: true`) **and** start a second copy of an already active identical command instead of returning the existing id |
+| `--wait` | Do not return at `running`: poll until the job is terminal (or turns `lost`) and exit with its own code. A dedup hit waits for the active job instead of starting another |
 | `--json` | Print the result as JSON |
 
 The start call returns when the worker has confirmed `running`, or after the
 start grace (`job_start_grace_ms`, default 500 ms) with a warning. It does not
-wait for the command to finish. A worker that exits before writing `running`
-is reported as `failed` in the same call.
+wait for the command to finish (see `--wait`). A worker that exits before
+writing `running` is reported as `failed` in the same call.
+
+### Exit status
+
+`job start` is scriptable because the process status distinguishes the three
+outcomes instead of collapsing them into success/error:
+
+| Exit | Meaning | stdout |
+|---|---|---|
+| `0` | A new job was created | its id |
+| `2` | **Busy**: the identical command is already active; nothing was started | the existing id |
+| `1` | The start failed: store unavailable, record not writable, a refusal | the error (stderr) |
+
+`2` is the same "findings, not a failure" grammar as `workset check` (0 clean /
+2 findings / 1 error). It is deliberately not `75` (`EX_TEMPFAIL`, which invites
+a retry into the same active job) and not `1` (which would hide "busy" among real
+failures). With `--wait` the status is the job's own instead: `0` for a clean
+done, `1` for failed/cancelled/lost, otherwise the job's exit code (clamped to
+1..255).
 
 ### Idempotency
 
 The deduplication key is `sha256` over the symlink-resolved working directory
 and every argv element, NUL-separated. While an identical command from the
 same directory is `starting` or `running`, another start returns that job's id
-with `deduped: true` and starts nothing; it does not consume a second limit
-slot. Terminal jobs are ignored, so a finished command can be run again.
+with `deduped: true` / `busy: true` and exit status `2`, and starts nothing; it
+does not consume a second limit slot. Terminal jobs are ignored, so a finished
+command can be run again. Pass `--force` (MCP `force=true`) when a second copy
+is really wanted: it bypasses the dedup and returns a fresh id with status `0`.
 
 The check is a lookup before the write, not a unique index: two starts issued
 in the same instant can still both create a job. It is a retry guard, not a
@@ -148,7 +170,8 @@ host that points at the same store.
 
 Zero disables a limit. Exceeding one refuses the start with a message naming
 the violated limit; `--force` starts anyway and the record carries
-`over_limit: true`.
+`over_limit: true`. The same `--force` also overrides the idempotency check: one
+word means "I know what I am doing" for both gates.
 
 Active means stored `starting` or `running` — including a job a reader now
 shows as `lost`. A crashed run therefore keeps its slot until its record is

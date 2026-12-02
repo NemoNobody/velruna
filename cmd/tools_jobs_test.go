@@ -59,6 +59,45 @@ func TestJobStartRequestsRejectsBothShapes(t *testing.T) {
 	}
 }
 
+// TestStartJobBatchBusyHint pins the MCP shape of a dedup hit: the row is a
+// success (busy=true, deduped=true, no error), and the top-level hint tells the
+// agent to poll or force instead of retrying the same call.
+func TestStartJobBatchBusyHint(t *testing.T) {
+	api := newFakeJobAPI()
+	api.find = &model.Job{
+		ID:          "existing-id",
+		State:       model.JobRunning,
+		Limiter:     model.JobLimiterExec,
+		HeartbeatAt: time.Now().UTC(),
+		CreatedAt:   time.Now().Add(-time.Minute).UTC(),
+	}
+	spawn, calls := noSpawn(t)
+
+	out := startJobBatch(context.Background(), api, testJobConfig(), []jobStartRequest{
+		{Argv: []string{"go", "build", "./..."}, Cwd: t.TempDir()},
+	}, spawn)
+
+	if out.Count != 1 {
+		t.Fatalf("count = %d, want 1", out.Count)
+	}
+	row := out.Jobs[0]
+	if !row.Busy || !row.Deduped {
+		t.Errorf("row = %+v, want busy+deduped", row)
+	}
+	if row.Error != "" || row.State == "refused" {
+		t.Errorf("a busy row is not a failure: %+v", row)
+	}
+	if row.ID != "existing-id" {
+		t.Errorf("id = %q, want existing-id", row.ID)
+	}
+	if !strings.Contains(out.Hint, "already active") || !strings.Contains(out.Hint, "force=true") {
+		t.Errorf("hint = %q, want the busy explanation", out.Hint)
+	}
+	if *calls != 0 {
+		t.Errorf("spawn called %d time(s) for a busy row", *calls)
+	}
+}
+
 func TestStartJobBatchPartialRefusal(t *testing.T) {
 	api := newFakeJobAPI()
 	api.runningOnGet = true
@@ -139,6 +178,25 @@ func TestJobStartResultJSONKeys(t *testing.T) {
 		if _, ok := m[key]; !ok {
 			t.Errorf("start result lacks %q: %s", key, raw)
 		}
+	}
+}
+
+// TestJobStartResultJSONBusy pins the MCP field a dedup hit must carry: an
+// agent has to see "busy" as structured data, not as a prose warning.
+func TestJobStartResultJSONBusy(t *testing.T) {
+	raw, err := json.Marshal(jobStartResult{ID: "id1", State: "running", Deduped: true, Busy: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m["busy"] != true || m["deduped"] != true {
+		t.Errorf("busy/deduped missing from a dedup hit: %s", raw)
+	}
+	if _, ok := m["error"]; ok {
+		t.Errorf("a busy row must not carry an error: %s", raw)
 	}
 }
 
