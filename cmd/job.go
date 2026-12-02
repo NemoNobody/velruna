@@ -398,7 +398,8 @@ func awaitJobRunning(ctx context.Context, api jobAPI, id string, exited <-chan e
 			switch {
 			case gerr != nil:
 				return jobStartResult{ID: id, State: string(model.JobFailed),
-					Error: "worker exited before running: " + gerr.Error(), unknown: true}
+					Error: "worker exited; its record could not be read (" + gerr.Error() +
+						"); the command may have run — check job status", unknown: true}
 			case j.State == model.JobStarting:
 				reason := "worker exited before running"
 				code := jobWaitExitCode(werr)
@@ -998,7 +999,8 @@ confirmed running, but after a start-grace timeout the answer is
 state: starting with a warning (read state, not the status alone); 2 - busy
 (the identical command is already active, the id is printed, nothing was
 started); 1 - the start failed (store unavailable, a refusal, a worker that
-died before running, or a failed exec), with the reason on stderr. With
+died before running, or a failed exec), with the reason on stderr, or in the
+result block when the record was created. With
 --wait the status is the job's own instead: its exit code, 0 for a clean
 done, 1 for cancelled/lost and for a failed job without a usable code.
 Ctrl-C/SIGTERM stops the wait (exit 130) and leaves the job running.
@@ -1046,9 +1048,8 @@ Put child flags after --, e.g. 'velruna job start -- go test ./...'.`,
 					fatalErr(werr)
 				}
 			}
-			// A worker that died before running is a known failure: waiting for
-			// a record the store may still call `starting` would only stall for
-			// the never-started timeout.
+			// A known dead start has nothing to poll; an unreadable outcome is
+			// polled because the command may have run (see jobStartCanWait).
 			if jobFlags.startWait && jobStartCanWait(res, err) {
 				waitCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 				final, werr := awaitJobTerminal(waitCtx, c, res.ID)
