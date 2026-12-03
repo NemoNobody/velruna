@@ -866,10 +866,10 @@ func readJobLogText(ctx context.Context, api jobAPI, cfg *config.Config, id stri
 }
 
 // jobLogNote explains an empty answer. Printing nothing reads as "the job wrote
-// nothing", which is wrong in the most common early case: the live stream holds
-// back a redaction window until more output arrives, so a quiet job legitimately
-// shows no lines for its first few kilobytes. A grep that matches nothing is a
-// different answer again, and must not be reported as an empty job.
+// nothing", which is wrong in the most common early case: the live stream emits
+// a chunk only once it holds a full chunk plus the redaction window, so a quiet
+// job legitimately shows no lines for its first ~72 KiB. A grep that matches
+// nothing is a different answer again, and must not be reported as an empty job.
 func jobLogNote(j *model.Job, cfg *config.Config, final bool, segments int, chunks []model.JobLogChunk, bytes int64, grep string, now time.Time) string {
 	if j == nil {
 		return ""
@@ -893,8 +893,9 @@ func jobLogNote(j *model.Job, cfg *config.Config, final bool, segments int, chun
 		if window <= 0 {
 			return fmt.Sprintf("no output yet: the job is %s; retry in a moment", state)
 		}
-		return fmt.Sprintf("no output yet: the first %s stays buffered until more output arrives (it catches a credential split across the chunk boundary); the job is %s, pulse %s ago — retry later, or read the log after it finishes",
-			jobHumanBytes(window), state, jobHumanAge(j.HeartbeatAge(now)))
+		chunk := int64(job.DefaultStreamChunkBytes)
+		return fmt.Sprintf("no output yet: live chunks start after %s (one %s chunk plus the %s redaction window, so a credential split across the boundary is seen whole); the job is %s, pulse %s ago — retry later, or read the log after it finishes",
+			jobHumanBytes(chunk+window), jobHumanBytes(chunk), jobHumanBytes(window), state, jobHumanAge(j.HeartbeatAge(now)))
 	case len(chunks) == 0:
 		return fmt.Sprintf("no output was recorded: the job finished as %s without writing anything", state)
 	default:

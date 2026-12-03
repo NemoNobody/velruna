@@ -791,8 +791,8 @@ func TestJobLogNoteExplainsEmptyAnswers(t *testing.T) {
 	running := &model.Job{State: model.JobRunning, HeartbeatInterval: 5, HeartbeatAt: now.Add(-2 * time.Second)}
 
 	note := jobLogNote(running, cfg, false, 0, nil, 0, "", now)
-	if !strings.Contains(note, "no output yet") || !strings.Contains(note, "8.0 KiB") {
-		t.Errorf("running job note = %q, want the buffered-window explanation", note)
+	if !strings.Contains(note, "no output yet") || !strings.Contains(note, "72.0 KiB") {
+		t.Errorf("running job note = %q, want the chunk-plus-window threshold", note)
 	}
 
 	if note := jobLogNote(running, &config.Config{}, false, 0, nil, 0, "", now); !strings.Contains(note, "retry in a moment") {

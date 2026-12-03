@@ -239,13 +239,19 @@ live chunks:
 | Chunk id | `<job-id>-<segment>-<seq>`, so a retried append is a no-op |
 | Segment rotation | `job_log_segment_bytes`, default 8 MiB; `0` disables rotation |
 | Total live budget | `job_log_max_total_bytes`, default 32 MiB; `0` = unlimited |
-| Redaction overlap | `job_redact_tail_bytes`, default 8 KiB |
+| Redaction overlap | `job_redact_tail_bytes`, default 8 KiB; live chunks become visible after chunk + overlap (≈72 KiB by default) |
 
 Text is redacted **before** it is chunked. The newest 8 KiB is held back until
 the next write (or the final flush), so a credential split across a chunk
 boundary is still seen whole; the cut point is also moved back if it would
 split a detected span. A secret longer than the overlap window can still be
 cut — that residual risk is the reason for the window, not a guarantee.
+
+Because a chunk is emitted only when a full chunk plus the overlap window is
+buffered, a running job shows no live lines until roughly **72 KiB** (64 KiB +
+8 KiB by default) have been written; `job log` explains that instead of
+printing nothing. For shorter output, read after the job finishes (or use
+`--wait`).
 
 When the total budget is exhausted, the job keeps running and the remaining
 output is discarded; `dropped_chars` reports how many runes were lost. A store
