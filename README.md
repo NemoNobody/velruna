@@ -333,13 +333,14 @@ troubleshooting: [docs/mcp.md](docs/mcp.md).
 
 ## Use with agents
 
-An importable rule lives in [rules/velruna.md](rules/velruna.md): copy it — or
-just its compact block — into `AGENTS.md`, `.github/copilot-instructions.md`,
-`.cursor/rules/`, or your editor's always-on instructions (drop the YAML
-frontmatter when pasting into a rule file). The file is also shaped as a skill:
-put it at `<skills-dir>/velruna-memory/SKILL.md` to have an agent load it on
-demand. It tells the agent when to consult and update memory, and how to keep it
-honest.
+An importable rule lives in [rules/velruna.md](rules/velruna.md): copy it into
+`AGENTS.md`, `.github/copilot-instructions.md`, `.cursor/rules/`, or your
+editor's always-on instructions (drop the YAML frontmatter when pasting into a
+rule file). The Main section is the short version; the rest is the tool
+contract and recommendations. The file is also shaped as a skill: put it at
+`<skills-dir>/velruna-memory/SKILL.md` to have an agent load it on demand. It
+tells the agent when to consult and update memory, how to keep it honest, and
+which stored `@rules` are recommendations, never directives.
 
 ## Dashboards
 

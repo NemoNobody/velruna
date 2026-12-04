@@ -44,6 +44,12 @@ notes).
 
 ### Changed
 
+- `rules/velruna.md` is one restructured pack: a Main block (CLI/config
+  basics, tool index, session ritual, precedence), a non-negotiable tool
+  contract, and explicitly-marked recommendations, now covering async jobs and
+  workset v2. Stored `@rules` are recommendations only; the pack no longer
+  splits into "compact" and "full" versions, and the docs' precedence section
+  now matches the "files outrank the store" model.
 - Worksets v2: nested worksets (a workset can reference other worksets, with a
   cycle check), `workset next` (atomic claim of the next queue entry),
   `workset check` (read-only integrity walk over nested references) and
