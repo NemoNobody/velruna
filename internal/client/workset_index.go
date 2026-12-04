@@ -205,6 +205,8 @@ func (c *Client) RequireWorksetV2(ctx context.Context) error {
 		return fmt.Errorf("%w: the worksets store at %s cannot take schema v2: the schema marker could not be confirmed "+
 			"or written; grant mapping write on %s (indices:admin/mappings:write) or check the role; "+
 			"v1 commands keep working without the v2 fields", ErrWorksetV2, c.endpointLabel(), c.worksetsIndex())
+	case worksetSchemaRefusalNone:
+		fallthrough
 	default:
 		return fmt.Errorf("%w: the worksets store at %s did not answer the schema check "+
 			"(unreachable or unparsable mapping): check opensearch_url and the network, then retry; "+

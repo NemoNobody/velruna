@@ -164,7 +164,7 @@ func jobStartRowCountsOf(res jobStartResult, err error) jobStartRowCounts {
 		c.failed++
 	}
 	if err == nil && res.OverLimit && res.State != jobStartStateUnknown &&
-		!(res.State == string(model.JobFailed) && !res.started) {
+		(res.State != string(model.JobFailed) || res.started) {
 		c.over++
 	}
 	return c
