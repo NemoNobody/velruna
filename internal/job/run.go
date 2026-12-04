@@ -225,26 +225,33 @@ func VerifyProcess(j *model.Job) error {
 	if !ProcessAlive(j.Pid) {
 		return fmt.Errorf("cancel: pid %d is not running", j.Pid)
 	}
+	// A kill is only safe when we can prove the pid still names the process the
+	// record described. "pid is alive" is not proof: the OS may have reused the
+	// pid for an unrelated process. The record carries the facts we verify
+	// against — a start time and a command-line prefix — and a platform that
+	// cannot answer either must refuse, not downgrade to a bare liveness check.
 	if j.PidStartTime != 0 {
 		started, err := ProcessStartTime(j.Pid)
 		switch {
 		case errors.Is(err, ErrProcessInfoUnsupported):
-			// No start time on this platform; the prefix check below is the
-			// remaining guard.
+			return fmt.Errorf("cancel: cannot read the start time of pid %d on this platform; refusing --force", j.Pid)
 		case err != nil:
 			return fmt.Errorf("cancel: read start time of pid %d: %w", j.Pid, err)
 		case started != j.PidStartTime:
 			return fmt.Errorf("cancel: pid %d was reused (start time %d, expected %d)", j.Pid, started, j.PidStartTime)
 		}
 	}
-	argv, err := ProcessCmdline(j.Pid)
-	if err != nil {
-		if errors.Is(err, ErrProcessInfoUnsupported) {
-			return nil
+	if len(j.CmdPrefix) > 0 {
+		argv, err := ProcessCmdline(j.Pid)
+		if err != nil {
+			if errors.Is(err, ErrProcessInfoUnsupported) {
+				return fmt.Errorf("cancel: cannot read the command line of pid %d on this platform; refusing --force", j.Pid)
+			}
+			return fmt.Errorf("cancel: read command line of pid %d: %w", j.Pid, err)
 		}
-		return fmt.Errorf("cancel: read command line of pid %d: %w", j.Pid, err)
-	}
-	if len(j.CmdPrefix) > 0 && len(argv) > 0 {
+		if len(argv) == 0 {
+			return fmt.Errorf("cancel: pid %d has no command line to verify; refusing --force", j.Pid)
+		}
 		for i, want := range j.CmdPrefix {
 			if i >= len(argv) {
 				break
@@ -256,6 +263,9 @@ func VerifyProcess(j *model.Job) error {
 				return fmt.Errorf("cancel: pid %d runs %q, expected %q", j.Pid, argv[i], want)
 			}
 		}
+	}
+	if j.PidStartTime == 0 && len(j.CmdPrefix) == 0 {
+		return fmt.Errorf("cancel: the job record carries nothing to verify pid %d against; refusing --force", j.Pid)
 	}
 	return nil
 }
@@ -391,9 +401,10 @@ func RunWorker(ctx context.Context, spec *Spec) error {
 		// The record says running and nothing executed: write the honest state
 		// instead of leaving a record the pulse will eventually call lost.
 		if _, ferr := c.FinishJob(keepCtx, spec.JobID, client.JobFinish{
-			State: model.JobFailed,
-			Error: fmt.Sprintf("start %q: %v", spec.Argv[0], err),
-			At:    time.Now().UTC(),
+			State:      model.JobFailed,
+			Error:      fmt.Sprintf("start %q: %v", spec.Argv[0], err),
+			StatsKnown: true, // the command never started, so nothing was captured
+			At:         time.Now().UTC(),
 		}); ferr != nil {
 			return fmt.Errorf("job worker: start %q: %v (finish: %w)", spec.Argv[0], err, ferr)
 		}
@@ -466,28 +477,43 @@ loop:
 		collectErr   error
 		logTruncated bool
 	)
-	maxBytes := collectMaxBytes(cfg.JobLogSegmentBytes)
+	tailBytes := cfg.JobRedactTailBytes
+	if tailBytes <= 0 {
+		tailBytes = DefaultStreamRedactTailBytes
+	}
+	maxBytes := collectMaxBytes(cfg.JobLogSegmentBytes, DefaultStreamChunkBytes, tailBytes)
 	for _, segment := range streamer.ClosedSegments() {
+		// Keep the hash slice aligned with segment numbers: a gap (or a failed
+		// consolidation) is an empty entry, so a reader maps segment -> document
+		// by index instead of guessing that only the tail failed.
+		for len(docHashes) < segment {
+			docHashes = append(docHashes, "")
+		}
 		hash, truncated, cerr := CollectSegment(keepCtx, c, spec.JobID, segment, maxBytes)
 		if cerr != nil {
 			collectErr = cerr
+			docHashes = append(docHashes, "")
 			continue
 		}
 		if truncated {
 			logTruncated = true
 		}
-		if hash == "" {
-			// An empty segment stores no document; there is no hash to report.
-			continue
-		}
 		docHashes = append(docHashes, hash)
-		finalHash = hash
+		if hash != "" {
+			finalHash = hash
+		}
 	}
 
 	stats := streamer.Stats()
 	state, exitCode, errText := classifyRun(runErr, timedOut, cancelled, ctxDone, timeout)
-	if collectErr != nil && errText == "" {
-		errText = "log consolidation: " + collectErr.Error()
+	// A consolidation failure means at least one segment exists only as live
+	// chunks; that must be visible even when the command left its own error, or
+	// the record would look fully consolidated.
+	if collectErr != nil {
+		if errText != "" {
+			errText += "; "
+		}
+		errText += "log consolidation: " + collectErr.Error()
 	}
 	// A flush error is already counted in StreamErrors; naming it in the record
 	// tells the reader why the tail may be short, not just that it was.
@@ -501,6 +527,7 @@ loop:
 		State:        state,
 		ExitCode:     exitCode,
 		Error:        errText,
+		StatsKnown:   true, // the worker's own measurement
 		FinalDocHash: finalHash,
 		LogSegments:  stats.Segments,
 		LogBytes:     stats.Bytes,
@@ -545,18 +572,24 @@ func heartbeatInterval(cfg *config.Config) time.Duration {
 }
 
 // collectMaxBytes is the storage budget for one consolidated segment. The
-// streamer closes a segment once it reaches JobLogSegmentBytes, so a smaller
-// budget would make the head+tail store drop the middle of a segment the
-// streamer captured in full. With rotation off there is one unbounded segment,
-// so the budget must be unlimited to keep the same promise.
-func collectMaxBytes(segmentBytes int64) int64 {
+// streamer closes a segment once its emitted bytes reach JobLogSegmentBytes,
+// but the rotation is checked only after the chunk that crosses the threshold,
+// and redaction markers can grow the stored text past the raw bytes it came
+// from. The budget carries headroom for one full chunk plus the redaction
+// window; a segment packed with short credential-shaped matches can still
+// inflate further (a marker is longer than the span it replaces), and then
+// StoreCaptured keeps head and tail and reports log_truncated — bounded and
+// visible, never silent. With rotation off there is one unbounded segment, so
+// the budget must be unlimited to keep the same promise.
+func collectMaxBytes(segmentBytes, chunkBytes, tailBytes int64) int64 {
 	if segmentBytes <= 0 {
 		return 0
 	}
-	if segmentBytes < client.DefaultExecMaxBytes {
+	budget := segmentBytes + chunkBytes + tailBytes
+	if budget < client.DefaultExecMaxBytes {
 		return client.DefaultExecMaxBytes
 	}
-	return segmentBytes
+	return budget
 }
 
 // classifyRun turns the wait outcome into the terminal state, the exit code and

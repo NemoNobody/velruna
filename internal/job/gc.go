@@ -52,15 +52,11 @@ func Sweep(ctx context.Context, store GCStore, cfg *config.Config, now time.Time
 	}
 	now = now.UTC()
 
-	if cfg.JobKeepDays > 0 {
-		cutoff := now.AddDate(0, 0, -cfg.JobKeepDays)
-		jobs, err := store.PruneTerminalJobs(ctx, cutoff, dryRun)
-		if err != nil {
-			return report, fmt.Errorf("job gc: prune terminal jobs: %w", err)
-		}
-		report.Jobs = jobs
-	}
-
+	// Index safety is computed BEFORE terminal records are pruned. The check
+	// reads each job record (GetJob) to prove its chunks are redundant; if the
+	// records were pruned first, a partially consolidated job would read as
+	// "not found" and its chunks — the only copy of the unconsolidated
+	// segments — would be deleted in the same run.
 	if cfg.JobLogKeepDays > 0 {
 		cutoff := now.AddDate(0, 0, -cfg.JobLogKeepDays)
 		if dryRun {
@@ -80,6 +76,15 @@ func Sweep(ctx context.Context, store GCStore, cfg *config.Config, now time.Time
 			report.LogIndices = deleted
 			report.LogIndicesSkipped = skipped
 		}
+	}
+
+	if cfg.JobKeepDays > 0 {
+		cutoff := now.AddDate(0, 0, -cfg.JobKeepDays)
+		jobs, err := store.PruneTerminalJobs(ctx, cutoff, dryRun)
+		if err != nil {
+			return report, fmt.Errorf("job gc: prune terminal jobs: %w", err)
+		}
+		report.Jobs = jobs
 	}
 
 	return report, nil

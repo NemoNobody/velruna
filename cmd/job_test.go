@@ -710,6 +710,93 @@ func TestJobStatusViewFreshStartingHasNoPulse(t *testing.T) {
 	}
 }
 
+func TestJobStatusViewTerminalIsNotStale(t *testing.T) {
+	now := time.Now().UTC()
+	j := &model.Job{
+		ID:                "j1",
+		State:             model.JobDone,
+		HeartbeatAt:       now.Add(-time.Hour),
+		HeartbeatInterval: 5,
+		CreatedAt:         now.Add(-2 * time.Hour),
+	}
+	v := jobStatusViewOf(j, now)
+	if v.Stale {
+		t.Error("a terminal job must not be reported stale")
+	}
+	if v.NoPulse {
+		t.Error("a terminal job must not report no_pulse")
+	}
+	if v.HeartbeatAgeS == nil || *v.HeartbeatAgeS != 3600 {
+		t.Errorf("heartbeat_age_s = %v, want 3600 (the pulse age is still reported)", v.HeartbeatAgeS)
+	}
+}
+
+func TestCancelForceRefusesForeignHost(t *testing.T) {
+	api := newFakeJobAPI()
+	api.jobs["j1"] = &model.Job{
+		ID:          "j1",
+		State:       model.JobRunning,
+		Host:        "another-machine",
+		HeartbeatAt: time.Now().UTC(),
+		CreatedAt:   time.Now().UTC(),
+	}
+	res, err := cancelJob(context.Background(), api, "j1", true)
+	if err == nil {
+		t.Fatal("a foreign-host job must be refused, not reported as a successful kill")
+	}
+	if !strings.Contains(err.Error(), "another-machine") {
+		t.Errorf("error = %v, want the offending host in the message", err)
+	}
+	if res.ID != "" {
+		t.Errorf("refusal result carries id %q, want an empty result", res.ID)
+	}
+}
+
+func TestCancelCooperativeLostIsHonest(t *testing.T) {
+	api := newFakeJobAPI()
+	now := time.Now().UTC()
+	api.jobs["j1"] = &model.Job{
+		ID:                "j1",
+		State:             model.JobRunning,
+		HeartbeatAt:       now.Add(-2 * time.Minute),
+		HeartbeatInterval: 5,
+		CreatedAt:         now.Add(-10 * time.Minute),
+	}
+	res, err := cancelJob(context.Background(), api, "j1", false)
+	if err != nil {
+		t.Fatalf("cancelJob: %v", err)
+	}
+	if res.State != string(model.JobLost) {
+		t.Errorf("state = %q, want lost", res.State)
+	}
+	if !strings.Contains(res.Message, "lost") {
+		t.Errorf("message = %q, want an honest lost wording", res.Message)
+	}
+}
+
+func TestReadJobLogTextTruncationNote(t *testing.T) {
+	api := newFakeJobAPI()
+	api.jobs["j5"] = &model.Job{ID: "j5", State: model.JobRunning}
+	api.chunks = make([]model.JobLogChunk, jobLogChunkReadLimit)
+	for i := range api.chunks {
+		api.chunks[i] = model.JobLogChunk{JobID: "j5", Seq: i + 1, Text: "line\n"}
+	}
+
+	text, final, note, err := readJobLogText(context.Background(), api, &config.Config{}, "j5", -1, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final {
+		t.Error("final = true, want false for a live job")
+	}
+	if text == "" {
+		t.Fatal("text is empty")
+	}
+	if !strings.Contains(note, "longer than") {
+		t.Errorf("note = %q, want a truncation note", note)
+	}
+}
+
 func TestFilterJobLogLines(t *testing.T) {
 	text := "alpha\nBeta\ngamma\n"
 	if got := filterJobLogLines(text, "bet", 10); got != "Beta\n" {
@@ -760,6 +847,43 @@ func TestReadJobLogTextPrefersFinalDoc(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("text lacks %q: %q", want, text)
 		}
+	}
+}
+
+// TestReadJobLogTextReadsUnconsolidatedSegment pins the fallback for a gap in
+// the MIDDLE: LogDocHashes is indexed by segment number, so segment 1's chunks
+// are read while the documents of segments 0 and 2 are not shifted or reused.
+func TestReadJobLogTextReadsUnconsolidatedSegment(t *testing.T) {
+	api := newFakeJobAPI()
+	api.jobs["j6"] = &model.Job{
+		ID: "j6", State: model.JobDone,
+		FinalDocHash: "h3", LogSegments: 3, LogDocHashes: []string{"h1", "", "h3"},
+	}
+	api.doc = &model.Doc{Sections: []model.Section{{Order: 0, Text: "doc\n"}}}
+	api.chunks = []model.JobLogChunk{
+		{JobID: "j6", Segment: 0, Text: "dup0"},
+		{JobID: "j6", Segment: 1, Text: "only-chunk\n"},
+		{JobID: "j6", Segment: 2, Text: "dup2"},
+	}
+
+	text, final, note, err := readJobLogText(context.Background(), api, &config.Config{}, "j6", -1, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !final {
+		t.Error("final = false, want true (the job has consolidated documents)")
+	}
+	if !strings.Contains(text, "only-chunk") {
+		t.Errorf("the unconsolidated segment was not read: %q", text)
+	}
+	if strings.Contains(text, "dup0") || strings.Contains(text, "dup2") {
+		t.Errorf("chunks of already-consolidated segments leaked in: %q", text)
+	}
+	if !strings.Contains(note, "never consolidated") {
+		t.Errorf("note = %q, want a partial-consolidation warning", note)
+	}
+	if !strings.Contains(note, "1") {
+		t.Errorf("note = %q, want the segment number", note)
 	}
 }
 
@@ -820,18 +944,34 @@ func TestJobLogNoteExplainsEmptyAnswers(t *testing.T) {
 // depends on: a worker that inherits the parent's stdout would corrupt the
 // JSON-RPC stream with a single stray write.
 func TestWorkerCommandDoesNotInheritStdio(t *testing.T) {
-	cmd := newWorkerCmd("velruna")
+	cmd := newWorkerCmd("velruna", "j1")
 	if cmd.Stdout != nil || cmd.Stderr != nil {
 		t.Fatalf("worker inherits parent stdio: stdout=%v stderr=%v", cmd.Stdout, cmd.Stderr)
 	}
-	if len(cmd.Args) < 3 || cmd.Args[1] != "job" || cmd.Args[2] != "__run" {
-		t.Fatalf("worker args = %v, want <exe> job __run", cmd.Args)
+	if len(cmd.Args) != 4 || cmd.Args[1] != "job" || cmd.Args[2] != "__run" || cmd.Args[3] != "j1" {
+		t.Fatalf("worker args = %v, want <exe> job __run j1", cmd.Args)
 	}
 	if runtime.GOOS != "windows" {
 		v := reflect.ValueOf(cmd.SysProcAttr).Elem().FieldByName("Setsid")
 		if !v.IsValid() || !v.Bool() {
 			t.Error("the worker must be detached into its own session on unix")
 		}
+	}
+}
+
+// TestWorkerSpawnError pins the deferred-spawn error folding: a clean exit is
+// not an error, the worker's captured stderr names the pre-running reason, and
+// a spec-write failure is surfaced rather than hidden behind a bare exit code.
+func TestWorkerSpawnError(t *testing.T) {
+	if err := workerSpawnError(nil, nil, nil, "ignored"); err != nil {
+		t.Fatalf("a clean exit must not be an error: %v", err)
+	}
+	err := workerSpawnError(nil, nil, errors.New("exit status 1"), "velruna job __run: read job spec: empty payload")
+	if err == nil || !strings.Contains(err.Error(), "read job spec") {
+		t.Errorf("the worker's stderr reason was lost: %v", err)
+	}
+	if err := workerSpawnError(errors.New("pipe closed"), nil, nil, ""); err == nil || !strings.Contains(err.Error(), "write spec") {
+		t.Errorf("a spec write failure must surface: %v", err)
 	}
 }
 

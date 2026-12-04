@@ -33,6 +33,10 @@ type fakeGCStore struct {
 	deleteCalls int
 	listCalls   int
 
+	// calls records the method order so a test can pin "index safety before
+	// pruning records".
+	calls []string
+
 	jobCutoff   time.Time
 	indexCutoff time.Time
 	jobDryRun   bool
@@ -40,6 +44,7 @@ type fakeGCStore struct {
 
 func (f *fakeGCStore) PruneTerminalJobs(_ context.Context, olderThan time.Time, dryRun bool) ([]string, error) {
 	f.pruneCalls++
+	f.calls = append(f.calls, "prune")
 	f.jobCutoff = olderThan
 	f.jobDryRun = dryRun
 	if f.pruneErr != nil {
@@ -50,6 +55,7 @@ func (f *fakeGCStore) PruneTerminalJobs(_ context.Context, olderThan time.Time, 
 
 func (f *fakeGCStore) DeleteJobLogIndicesBefore(_ context.Context, cutoff time.Time) ([]string, []string, error) {
 	f.deleteCalls++
+	f.calls = append(f.calls, "delete")
 	f.indexCutoff = cutoff
 	if f.indexErr != nil {
 		return nil, nil, f.indexErr
@@ -59,6 +65,7 @@ func (f *fakeGCStore) DeleteJobLogIndicesBefore(_ context.Context, cutoff time.T
 
 func (f *fakeGCStore) JobLogIndicesBefore(_ context.Context, cutoff time.Time) ([]string, []string, error) {
 	f.listCalls++
+	f.calls = append(f.calls, "list")
 	f.indexCutoff = cutoff
 	if f.indexErr != nil {
 		return nil, nil, f.indexErr
@@ -110,6 +117,33 @@ func TestSweepUsesBothThresholds(t *testing.T) {
 	}
 	if len(report.LogIndicesSkipped) != 1 || report.LogIndicesSkipped[0] != "velruna-joblogs-2026.10.30" {
 		t.Errorf("skipped = %v, want the unfenced index the store refused to delete", report.LogIndicesSkipped)
+	}
+}
+
+// TestSweepChecksIndicesBeforePruning pins the ordering fix: the log-index
+// safety check reads job records, so it must run before any terminal record is
+// pruned. If pruning ran first, a partially consolidated record would read as
+// "not found" and its chunks — the only copy of the missing segments — would
+// be deleted in the same sweep.
+func TestSweepChecksIndicesBeforePruning(t *testing.T) {
+	store := &fakeGCStore{jobs: []string{"j1"}, indices: []string{"velruna-joblogs-2026.11.01"}}
+	cfg := &config.Config{JobKeepDays: 7, JobLogKeepDays: 3}
+	if _, err := Sweep(context.Background(), store, cfg, time.Now().UTC(), false); err != nil {
+		t.Fatalf("Sweep: %v", err)
+	}
+	if len(store.calls) != 2 || store.calls[0] != "delete" || store.calls[1] != "prune" {
+		t.Fatalf("call order = %v, want [delete prune]", store.calls)
+	}
+}
+
+func TestSweepDryRunListsBeforePruning(t *testing.T) {
+	store := &fakeGCStore{jobs: []string{"j1"}, indices: []string{"velruna-joblogs-2026.11.01"}}
+	cfg := &config.Config{JobKeepDays: 7, JobLogKeepDays: 3}
+	if _, err := Sweep(context.Background(), store, cfg, time.Now().UTC(), true); err != nil {
+		t.Fatalf("Sweep dry run: %v", err)
+	}
+	if len(store.calls) != 2 || store.calls[0] != "list" || store.calls[1] != "prune" {
+		t.Fatalf("call order = %v, want [list prune]", store.calls)
 	}
 }
 

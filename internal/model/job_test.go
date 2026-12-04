@@ -115,6 +115,28 @@ func TestJobNeverStarted(t *testing.T) {
 	}
 }
 
+func TestJobLogConsolidated(t *testing.T) {
+	cases := []struct {
+		name string
+		job  Job
+		want bool
+	}{
+		{"no output", Job{LogFinal: true}, true},
+		{"no output but a stream error", Job{LogFinal: true, StreamErrors: 1}, false},
+		{"counters zeroed by a forced cancel prove nothing", Job{LogFinal: false}, false},
+		{"single segment consolidated (legacy final hash)", Job{FinalDocHash: "h1"}, true},
+		{"all segments consolidated", Job{LogSegments: 3, LogDocHashes: []string{"h1", "h2", "h3"}}, true},
+		{"partial consolidation fails safety", Job{LogSegments: 3, LogDocHashes: []string{"h1", "h2"}, FinalDocHash: "h2"}, false},
+		{"a gap in the middle fails safety", Job{LogSegments: 3, LogDocHashes: []string{"h1", "", "h3"}, FinalDocHash: "h3"}, false},
+		{"no segments recorded but a final doc written", Job{LogSegments: 0, FinalDocHash: "h1"}, true},
+	}
+	for _, c := range cases {
+		if got := c.job.LogConsolidated(); got != c.want {
+			t.Errorf("%s: LogConsolidated = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 func TestJobEffectiveState(t *testing.T) {
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 

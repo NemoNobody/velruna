@@ -149,6 +149,36 @@ func (j *Job) EffectiveState(now time.Time) JobState {
 	return j.State
 }
 
+// LogConsolidated reports whether every closed segment of the job has a durable
+// consolidated document, so the live chunks are redundant and safe to garbage-
+// collect. LogSegments counts the closed segments (a segment is only closed
+// once it has output); LogDocHashes has one entry per closed segment, in
+// segment order, and an empty entry marks a segment whose consolidation failed.
+// Such a segment's chunks are still the only copy of its output.
+func (j *Job) LogConsolidated() bool {
+	if j.LogSegments > 0 {
+		if len(j.LogDocHashes) < j.LogSegments {
+			return false
+		}
+		for i := 0; i < j.LogSegments; i++ {
+			if j.LogDocHashes[i] == "" {
+				return false
+			}
+		}
+		return true
+	}
+	// No per-segment layout was recorded (an older record, or a job that wrote
+	// nothing): a single-segment job is consolidated iff its final document was
+	// written.
+	if j.FinalDocHash != "" {
+		return true
+	}
+	// Nothing was captured and nothing failed: there is no chunk to protect.
+	// Only the worker can vouch for that (LogFinal); a record closed by a
+	// forced cancel has zeroed counters that prove nothing.
+	return j.LogFinal && j.LogBytes == 0 && j.StreamErrors == 0
+}
+
 // Job is one async job record (one document in the jobs index).
 //
 // Argv holds the REDACTED command line: the raw one never reaches the store,
@@ -189,6 +219,11 @@ type Job struct {
 	LogSegments  int   `json:"log_segments,omitempty"`
 	LogBytes     int64 `json:"log_bytes,omitempty"`
 	DroppedChars int64 `json:"dropped_chars,omitempty"`
+	// LogFinal records that the WORKER wrote the counters below: it is the only
+	// writer that knows how much it captured. A terminal record closed by
+	// someone else (a forced cancel of a lost job) leaves it false, so a reader
+	// cannot mistake zeroed counters for "this job wrote nothing".
+	LogFinal bool `json:"log_final,omitempty"`
 	// StreamErrors counts live-chunk appends the store rejected for good. The
 	// bytes behind them are missing from the log, so a reader must see the gap
 	// as a number instead of trusting log_bytes.
@@ -196,7 +231,10 @@ type Job struct {
 	// LogTruncated reports that consolidation kept the head and tail of a
 	// segment and dropped its middle (the stored document is shorter than the
 	// captured stream).
-	LogTruncated bool     `json:"log_truncated,omitempty"`
+	LogTruncated bool `json:"log_truncated,omitempty"`
+	// LogDocHashes has one entry per closed segment, in segment order; an empty
+	// entry marks a segment whose consolidation failed (its chunks are the only
+	// copy of that output). FinalDocHash is the last non-empty entry.
 	LogDocHashes []string `json:"log_doc_hashes,omitempty"`
 	FinalDocHash string   `json:"final_doc_hash,omitempty"`
 

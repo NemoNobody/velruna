@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NemoNobody/velruna/internal/client"
 	"github.com/NemoNobody/velruna/internal/config"
 )
 
@@ -134,5 +135,17 @@ func TestWrapperPrefix(t *testing.T) {
 	}
 	if got[0] == "" {
 		t.Error("the executable name must not be empty")
+	}
+}
+
+func TestCollectMaxBytes(t *testing.T) {
+	if got := collectMaxBytes(0, 64<<10, 8<<10); got != 0 {
+		t.Errorf("rotation off must be unlimited: got %d, want 0", got)
+	}
+	if got := collectMaxBytes(8<<20, 64<<10, 8<<10); got != 8<<20+(64<<10)+(8<<10) {
+		t.Errorf("budget = %d, want segment + chunk + window", got)
+	}
+	if got := collectMaxBytes(1<<10, 64<<10, 8<<10); got != client.DefaultExecMaxBytes {
+		t.Errorf("small segment = %d, want the %d floor", got, client.DefaultExecMaxBytes)
 	}
 }

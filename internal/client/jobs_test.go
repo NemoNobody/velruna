@@ -329,6 +329,7 @@ func TestFinishJobRecordsLogCounters(t *testing.T) {
 	if _, err := c.FinishJob(context.Background(), "j1", JobFinish{
 		State:        model.JobDone,
 		ExitCode:     &exit,
+		StatsKnown:   true,
 		FinalDocHash: "doc-b",
 		LogSegments:  2,
 		LogBytes:     12345,
@@ -358,6 +359,42 @@ func TestFinishJobRecordsLogCounters(t *testing.T) {
 	}
 	if stored.FinalDocHash != "doc-b" {
 		t.Errorf("final_doc_hash = %q, want doc-b", stored.FinalDocHash)
+	}
+	if !stored.LogFinal {
+		t.Error("log_final = false: the worker's own finish must mark the counters authoritative")
+	}
+}
+
+// TestFinishJobWithoutStatsKeepsTheRecord pins the safety rule behind a forced
+// cancel: a caller that does not know the log counters must not zero another
+// writer's numbers or claim the job wrote nothing.
+func TestFinishJobWithoutStatsKeepsTheRecord(t *testing.T) {
+	job := startingJob("j1", "k1")
+	job.State = model.JobRunning
+	job.LogSegments = 2
+	job.LogBytes = 4096
+	job.StreamErrors = 1
+	job.LogDocHashes = []string{"doc-a"}
+	job.LogFinal = true
+	store := newFakeJobs(job)
+	c := newJobsTestClient(t, store)
+
+	if _, err := c.FinishJob(context.Background(), "j1", JobFinish{
+		State: model.JobCancelled,
+		Error: "canceled with --force",
+		At:    time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("FinishJob: %v", err)
+	}
+	stored, err := c.GetJob(context.Background(), "j1")
+	if err != nil {
+		t.Fatalf("GetJob: %v", err)
+	}
+	if stored.LogSegments != 2 || stored.LogBytes != 4096 || stored.StreamErrors != 1 {
+		t.Errorf("counters were zeroed by a stats-less finish: %+v", stored)
+	}
+	if stored.LogConsolidated() {
+		t.Error("the preserved counters say a partially consolidated job is safe to prune; the chunks would be lost")
 	}
 }
 
@@ -457,7 +494,7 @@ func TestDeleteJobLogIndicesBeforeKeepsUnconsolidated(t *testing.T) {
 		case r.Method == http.MethodGet && r.Path == "/velruna-jobs/_doc/j-ok":
 			return http.StatusOK, `{"_index":"velruna-jobs","_id":"j-ok","found":true,"_source":{"job_id":"j-ok","state":"done","final_doc_hash":"h1"}}`
 		case r.Method == http.MethodGet && r.Path == "/velruna-jobs/_doc/j-bad":
-			return http.StatusOK, `{"_index":"velruna-jobs","_id":"j-bad","found":true,"_source":{"job_id":"j-bad","state":"failed"}}`
+			return http.StatusOK, `{"_index":"velruna-jobs","_id":"j-bad","found":true,"_source":{"job_id":"j-bad","state":"failed","log_segments":1,"log_doc_hashes":[]}}`
 		}
 		return http.StatusInternalServerError, `{"error":"unexpected request: ` + r.Method + ` ` + r.Path + `"}`
 	})
@@ -478,13 +515,83 @@ func TestDeleteJobLogIndicesBeforeKeepsUnconsolidated(t *testing.T) {
 	}
 }
 
+// TestDeleteJobLogIndicesBeforeKeepsPartiallyConsolidated pins the segment-level
+// safety rule: a job whose FinalDocHash is set but whose LogDocHashes cover
+// fewer segments than LogSegments records is only partially consolidated. Its
+// chunks are still the only copy of the missing segments, so the index must
+// survive. Checking only FinalDocHash would wrongly delete it.
+func TestDeleteJobLogIndicesBeforeKeepsPartiallyConsolidated(t *testing.T) {
+	c, fake := newFakeClient(t, func(r recordedRequest) (int, string) {
+		switch {
+		case r.Method == http.MethodGet && r.Path == "/velruna-joblogs-*/_settings":
+			return http.StatusOK, `{"velruna-joblogs-2026.11.01":{"settings":{}}}`
+		case r.Method == http.MethodPost && r.Path == "/velruna-joblogs-2026.11.01/_search":
+			return http.StatusOK, `{"hits":{"total":{"value":1},"hits":[]},"aggregations":{"jobs":{"sum_other_doc_count":0,"buckets":[{"key":"j-partial","doc_count":3}]}}}`
+		case r.Method == http.MethodGet && r.Path == "/velruna-jobs/_doc/j-partial":
+			// Three closed segments, but only two consolidated documents: the
+			// third segment's chunks are the only copy of its output.
+			return http.StatusOK, `{"_index":"velruna-jobs","_id":"j-partial","found":true,"_source":{"job_id":"j-partial","state":"done","log_segments":3,"log_doc_hashes":["h1","h2"],"final_doc_hash":"h2"}}`
+		}
+		return http.StatusInternalServerError, `{"error":"unexpected request: ` + r.Method + ` ` + r.Path + `"}`
+	})
+
+	cutoff := time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC)
+	deleted, skipped, err := c.DeleteJobLogIndicesBefore(context.Background(), cutoff)
+	if err != nil {
+		t.Fatalf("DeleteJobLogIndicesBefore: %v", err)
+	}
+	if len(deleted) != 0 {
+		t.Errorf("deleted = %v, want none: the index holds a partially consolidated job", deleted)
+	}
+	if strings.Join(skipped, ",") != "velruna-joblogs-2026.11.01" {
+		t.Errorf("skipped = %v, want the index with the partially consolidated job", skipped)
+	}
+	if len(fake.requestsFor(http.MethodDelete, "/velruna-joblogs-")) != 0 {
+		t.Error("the sweep deleted an index whose chunks are still the only copy of a segment")
+	}
+}
+
+// TestDeleteJobLogIndicesBeforeKeepsForcedCancelRecord pins the other half of
+// the blocker: a record closed by `cancel --force` carries zeroed log counters
+// and no log_final, because that writer never measured the stream. Zero
+// counters must not be read as "this job wrote nothing", or the index holding
+// a killed worker's chunks would be deleted.
+func TestDeleteJobLogIndicesBeforeKeepsForcedCancelRecord(t *testing.T) {
+	c, fake := newFakeClient(t, func(r recordedRequest) (int, string) {
+		switch {
+		case r.Method == http.MethodGet && r.Path == "/velruna-joblogs-*/_settings":
+			return http.StatusOK, `{"velruna-joblogs-2026.11.01":{"settings":{}}}`
+		case r.Method == http.MethodPost && r.Path == "/velruna-joblogs-2026.11.01/_search":
+			return http.StatusOK, `{"hits":{"total":{"value":1},"hits":[]},"aggregations":{"jobs":{"sum_other_doc_count":0,"buckets":[{"key":"j-forced","doc_count":3}]}}}`
+		case r.Method == http.MethodGet && r.Path == "/velruna-jobs/_doc/j-forced":
+			return http.StatusOK, `{"_index":"velruna-jobs","_id":"j-forced","found":true,"_source":{"job_id":"j-forced","state":"cancelled"}}`
+		}
+		return http.StatusInternalServerError, `{"error":"unexpected request: ` + r.Method + ` ` + r.Path + `"}`
+	})
+
+	cutoff := time.Date(2026, 11, 3, 0, 0, 0, 0, time.UTC)
+	deleted, skipped, err := c.DeleteJobLogIndicesBefore(context.Background(), cutoff)
+	if err != nil {
+		t.Fatalf("DeleteJobLogIndicesBefore: %v", err)
+	}
+	if len(deleted) != 0 {
+		t.Errorf("deleted = %v, want none: a forced cancel cannot prove the chunks redundant", deleted)
+	}
+	if strings.Join(skipped, ",") != "velruna-joblogs-2026.11.01" {
+		t.Errorf("skipped = %v, want the index with the forced-cancel record", skipped)
+	}
+	if len(fake.requestsFor(http.MethodDelete, "/velruna-joblogs-")) != 0 {
+		t.Error("the sweep deleted an index whose job never reported its log counters")
+	}
+}
+
 // pruneHits deliberately includes records the query should have filtered out
 // (running, starting, recent): the state whitelist and the cutoff must hold in
 // code even if the store returns them.
 const pruneHits = `{"hits":{"total":{"value":6},"hits":[
-	{"_index":"velruna-jobs","_id":"old-done","_seq_no":1,"_primary_term":1,"_source":{"job_id":"old-done","state":"done","finished_at":"2026-11-01T00:00:00Z"}},
-	{"_index":"velruna-jobs","_id":"old-failed","_seq_no":2,"_primary_term":1,"_source":{"job_id":"old-failed","state":"failed","finished_at":"2026-11-02T00:00:00Z"}},
-	{"_index":"velruna-jobs","_id":"old-cancelled","_seq_no":3,"_primary_term":1,"_source":{"job_id":"old-cancelled","state":"cancelled","finished_at":"2026-11-01T12:00:00Z"}},
+	{"_index":"velruna-jobs","_id":"old-done","_seq_no":1,"_primary_term":1,"_source":{"job_id":"old-done","state":"done","log_final":true,"finished_at":"2026-11-01T00:00:00Z"}},
+	{"_index":"velruna-jobs","_id":"old-failed","_seq_no":2,"_primary_term":1,"_source":{"job_id":"old-failed","state":"failed","log_final":true,"finished_at":"2026-11-02T00:00:00Z"}},
+	{"_index":"velruna-jobs","_id":"old-cancelled","_seq_no":3,"_primary_term":1,"_source":{"job_id":"old-cancelled","state":"cancelled","log_final":true,"finished_at":"2026-11-01T12:00:00Z"}},
 	{"_index":"velruna-jobs","_id":"old-running","_seq_no":4,"_primary_term":1,"_source":{"job_id":"old-running","state":"running","finished_at":"2026-11-01T00:00:00Z"}},
 	{"_index":"velruna-jobs","_id":"old-starting","_seq_no":5,"_primary_term":1,"_source":{"job_id":"old-starting","state":"starting"}},
 	{"_index":"velruna-jobs","_id":"recent-done","_seq_no":6,"_primary_term":1,"_source":{"job_id":"recent-done","state":"done","finished_at":"2026-11-04T12:00:00Z"}}

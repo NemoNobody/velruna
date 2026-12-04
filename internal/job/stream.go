@@ -26,6 +26,12 @@ const (
 	// safe because AppendJobLogChunk is idempotent on (job, segment, seq).
 	streamAppendRetries = 2
 
+	// streamQueueSize bounds the chunk queue between the producer (the
+	// command's output copier) and the store writer. When the store cannot
+	// keep up the queue fills and the producer drops chunks rather than block,
+	// so a store outage stalls the command's log, never the command itself.
+	streamQueueSize = 16
+
 	// streamLogField names the redaction audit field of the live stream.
 	streamLogField = "job_log"
 )
@@ -65,7 +71,9 @@ type StreamStats struct {
 	Bytes int64
 	// Chunks is the number of chunks actually handed to the sink.
 	Chunks int
-	// Dropped is the rune count discarded after MaxTotalBytes was reached.
+	// Dropped is the rune count discarded: output that crossed MaxTotalBytes,
+	// or chunks the store could not keep up with (the queue was full). Either
+	// way it is output the reader will not find in the log.
 	Dropped int64
 	// Errors counts failed store appends, retries included. The stream never
 	// fails the job over a store hiccup; it records and continues.
@@ -82,20 +90,52 @@ type StreamStats struct {
 type Streamer struct {
 	opts StreamOptions
 
+	// queue carries redacted pieces from the producer (Write) to the writer
+	// goroutine. The writer owns seq, segment, segSize and closed; the producer
+	// owns pending and accept. stats and lastErr are shared and mu-guarded.
+	queue chan chunkPiece
+	done  chan struct{}
+
 	mu      sync.Mutex
 	pending []byte
+	// final holds the EOF tail: chunks released by Flush that must not be
+	// dropped and cannot be sent through the queue (Flush holds mu while
+	// pumping, and the writer needs mu to finish a chunk — a blocking send
+	// there would deadlock). The writer drains the queue first, then this
+	// slice, so the order is preserved.
+	final  []chunkPiece
+	accept int64
+	stats  StreamStats
+
+	// seq, segment and segSize are touched only by the writer goroutine, so it
+	// reads them without mu. closed and lastErr are written by the writer under
+	// mu and read by Stats/ClosedSegments/Err under mu.
 	seq     int
 	segment int
 	segSize int64
-	accept  int64
-	stats   StreamStats
 	closed  []int
 	lastErr error
 }
 
-// NewStreamer returns a streamer bound to one job.
+// chunkPiece is one redacted chunk queued for the store writer. rawLen is the
+// raw byte count it was released from, so the writer can advance the stored-byte
+// and rotation accounting without re-deriving it from the redacted text.
+type chunkPiece struct {
+	text   string
+	rawLen int
+	ts     time.Time
+}
+
+// NewStreamer returns a streamer bound to one job. It starts the store writer
+// goroutine immediately; Flush drains it and stops it.
 func NewStreamer(opts StreamOptions) *Streamer {
-	return &Streamer{opts: opts}
+	s := &Streamer{
+		opts:  opts,
+		queue: make(chan chunkPiece, streamQueueSize),
+		done:  make(chan struct{}),
+	}
+	go s.writer()
+	return s
 }
 
 // Write buffers the command's output and emits whatever is old enough to be
@@ -137,15 +177,17 @@ func (s *Streamer) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// Flush emits the held tail and closes the current segment. It is the worker's
-// last act before consolidation.
+// Flush emits the held tail and drains the store writer before returning, so
+// consolidation sees every chunk that was accepted and the current segment is
+// closed. It is the worker's last act before consolidation.
 func (s *Streamer) Flush() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.pump(true)
-	if s.segSize > 0 {
-		s.closeSegment()
-	}
+	close(s.queue)
+	s.mu.Unlock()
+	<-s.done
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.lastErr
 }
 
@@ -206,7 +248,7 @@ func (s *Streamer) pump(final bool) {
 			// invalid tail, not a boundary we created.
 			release = len(s.pending)
 		}
-		s.emit(s.redact(s.pending[:release]), release)
+		s.enqueue(s.redact(s.pending[:release]), release, final)
 		s.pending = s.pending[release:]
 	}
 }
@@ -235,39 +277,81 @@ func (s *Streamer) redact(b []byte) string {
 	return red
 }
 
-// emit writes one chunk and rotates the segment when it fills up. Callers hold
-// s.mu.
-//
-// The counters advance only on a successful append: a chunk the store rejected
-// for good is missing from the log, so claiming its bytes and its chunk would
-// make log_bytes lie about output nobody can read. appendChunk has already
-// counted the failure in Errors.
-func (s *Streamer) emit(text string, rawLen int) {
+// enqueue hands one redacted chunk to the store writer without blocking on the
+// store. Callers hold s.mu. A full queue means the store cannot keep up with
+// the command's output: the chunk is dropped and counted, so the command keeps
+// running and the reader sees the gap in Dropped. At EOF (final) the tail is
+// kept in a separate buffer the writer drains after the queue — it must not be
+// dropped, and a blocking send here would deadlock (Flush holds mu while the
+// writer needs it to finish a chunk).
+func (s *Streamer) enqueue(text string, rawLen int, final bool) {
 	if text == "" {
 		return
 	}
+	pc := chunkPiece{text: text, rawLen: rawLen, ts: s.now()}
+	if final {
+		s.final = append(s.final, pc)
+		return
+	}
+	select {
+	case s.queue <- pc:
+	default:
+		s.stats.Dropped += int64(utf8.RuneCountInString(text))
+	}
+}
+
+// writer drains the queue in order, assigns seq and segment, and performs the
+// store appends. It is the sole owner of seq/segment/segSize/closed, so chunks
+// are numbered and segmented exactly as if the appends were synchronous. The
+// counters advance only on a successful append: a chunk the store rejected for
+// good is missing from the log, so claiming its bytes and its chunk would make
+// log_bytes lie about output nobody can read.
+func (s *Streamer) writer() {
+	for pc := range s.queue {
+		s.writeChunk(pc)
+	}
+	s.mu.Lock()
+	tail := s.final
+	s.final = nil
+	s.mu.Unlock()
+	for _, pc := range tail {
+		s.writeChunk(pc)
+	}
+	s.mu.Lock()
+	if s.segSize > 0 {
+		s.closeSegment()
+	}
+	close(s.done)
+	s.mu.Unlock()
+}
+
+func (s *Streamer) writeChunk(pc chunkPiece) {
 	s.seq++
 	chunk := &model.JobLogChunk{
 		JobID:   s.opts.JobID,
 		Segment: s.segment,
 		Seq:     s.seq,
-		Text:    text,
-		TS:      s.now(),
+		Text:    pc.text,
+		TS:      pc.ts,
 	}
 	if err := s.appendChunk(chunk); err != nil {
 		return
 	}
-	s.stats.Bytes += int64(rawLen)
+	s.mu.Lock()
+	s.stats.Bytes += int64(pc.rawLen)
 	s.stats.Chunks++
-	s.segSize += int64(rawLen)
+	s.segSize += int64(pc.rawLen)
 	if s.opts.SegmentBytes > 0 && s.segSize >= s.opts.SegmentBytes {
 		s.closeSegment()
 	}
+	s.mu.Unlock()
 }
 
 // appendChunk retries a bounded number of times, then records the failure and
 // returns it. A permanently failed chunk leaves a gap in seq; that is honest —
-// Errors counts it and the caller must not count its bytes as stored.
+// Errors counts it and the caller must not count its bytes as stored. It is
+// called by the writer goroutine without s.mu held, so the Error/lastErr
+// accounting is guarded separately.
 func (s *Streamer) appendChunk(chunk *model.JobLogChunk) error {
 	timeout := s.opts.AppendTimeout
 	if timeout <= 0 {
@@ -286,8 +370,10 @@ func (s *Streamer) appendChunk(chunk *model.JobLogChunk) error {
 			return nil
 		}
 		lastErr = err
+		s.mu.Lock()
 		s.lastErr = err
 		s.stats.Errors++
+		s.mu.Unlock()
 		if attempt >= streamAppendRetries {
 			return lastErr
 		}
