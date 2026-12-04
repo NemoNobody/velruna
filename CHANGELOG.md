@@ -10,6 +10,11 @@ notes).
 
 ### Added
 
+- Reserved project labels: a `project` starting with `@` is rejected on every
+  write edge (facts and worksets) before the store is contacted; the one
+  exception is `@rules` with `category` `rule`, the cross-project guidance
+  namespace. The shared store stays writable by every credentialed agent, so
+  the reserved prefix is not claimable by a normal write.
 - Async jobs: `velruna job start|status|log|cancel|gc` and the
   `velruna_job_start` / `velruna_job_status` / `velruna_job_log` /
   `velruna_job_cancel` MCP tools run a long exec or fetch detached from the

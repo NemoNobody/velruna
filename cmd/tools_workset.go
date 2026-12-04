@@ -215,6 +215,9 @@ func (s *mcpServer) worksetCreate(ctx context.Context, req *mcp.CallToolRequest,
 	if project == "" {
 		project = model.DefaultProject
 	}
+	if err := model.ValidateProjectLabel(project, ""); err != nil {
+		return nil, worksetOutput{}, fmt.Errorf("%s: %w", op, err)
+	}
 	c, cfg, err := s.worksetToolClient(ctx)
 	if err != nil {
 		return nil, worksetOutput{}, err

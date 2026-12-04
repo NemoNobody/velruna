@@ -142,6 +142,9 @@ listing (default ` + model.DefaultProject + `).`,
 			if project == "" {
 				project = model.DefaultProject
 			}
+			if err := model.ValidateProjectLabel(project, ""); err != nil {
+				fatalErr(err)
+			}
 			cfg, err := config.LoadConfig()
 			if err != nil {
 				fatalErr(err)

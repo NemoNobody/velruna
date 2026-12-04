@@ -7,7 +7,36 @@ import (
 	"time"
 )
 
-// TestValidCategory pins the category whitelist: unknown categories never age
+// TestValidateProjectLabel pins the reserved @ namespace: the shared store is
+// writable by every agent with credentials, so only @rules facts of category
+// rule may carry a reserved label; worksets (empty category) cannot.
+func TestValidateProjectLabel(t *testing.T) {
+	tests := []struct {
+		name     string
+		project  string
+		category string
+		wantErr  bool
+	}{
+		{"plain project", "global", "rule", false},
+		{"at in the middle", "team@example", "rule", false},
+		{"reserved prefix", "@foo", "rule", true},
+		{"bare prefix", "@", "rule", true},
+		{"rules with rule", "@rules", "rule", false},
+		{"rules with mixed-case rule", "@rules", "Rule", false},
+		{"rules with trimmed label", " @rules ", "rule", false},
+		{"rules with another category", "@rules", "config", true},
+		{"rules as a workset project", "@rules", "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateProjectLabel(tt.project, tt.category)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateProjectLabel(%q, %q) = %v, wantErr %v", tt.project, tt.category, err, tt.wantErr)
+			}
+		})
+	}
+}
+
 // (silent rot), so callers reject them at the edge. Matching is
 // case-insensitive because tool input arrives in arbitrary case.
 func TestValidCategory(t *testing.T) {
