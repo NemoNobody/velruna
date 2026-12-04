@@ -157,8 +157,9 @@ func TestTerminateEscalatesToHardKill(t *testing.T) {
 }
 
 // TestProcessInfoDegradesWithoutProcfs pins the macOS/container path: with no
-// process table the readers return ErrProcessInfoUnsupported, so VerifyProcess
-// and RunWorker degrade instead of failing on a raw ENOENT.
+// process table the readers return ErrProcessInfoUnsupported, and VerifyProcess
+// must refuse rather than degrade to a bare "pid is alive" check. Killing a pid
+// we cannot prove still names the recorded process is worse than not killing.
 func TestProcessInfoDegradesWithoutProcfs(t *testing.T) {
 	old := procRoot
 	procRoot = t.TempDir() // an empty tree: no /proc/<pid>/stat there
@@ -170,9 +171,13 @@ func TestProcessInfoDegradesWithoutProcfs(t *testing.T) {
 	if _, err := ProcessCmdline(os.Getpid()); !errors.Is(err, ErrProcessInfoUnsupported) {
 		t.Fatalf("ProcessCmdline = %v, want ErrProcessInfoUnsupported", err)
 	}
-	// The pid is alive; only the metadata is unavailable, and that is a
-	// degradation, not a refusal.
-	if err := VerifyProcess(&model.Job{Pid: os.Getpid()}); err != nil {
-		t.Fatalf("VerifyProcess on the degraded platform: %v", err)
+	// The pid is alive, but the platform cannot verify its identity: VerifyProcess
+	// must refuse, and a record that carries a command-line prefix must also be
+	// refused (the prefix cannot be checked).
+	if err := VerifyProcess(&model.Job{Pid: os.Getpid()}); err == nil {
+		t.Fatal("VerifyProcess passed with only a liveness check on the degraded platform")
+	}
+	if err := VerifyProcess(&model.Job{Pid: os.Getpid(), CmdPrefix: []string{"velruna", "job", "__run", "j1"}}); err == nil {
+		t.Fatal("VerifyProcess passed a command-line check it could not perform")
 	}
 }

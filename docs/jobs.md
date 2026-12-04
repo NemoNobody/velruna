@@ -31,7 +31,8 @@ velruna job gc --dry-run
 
 `job status` without an id lists the stored jobs that are still `starting` or
 `running` (up to 200, newest first); `--all` lists every stored job (the same
-200-row cap). The MCP tools are the same surface, with a batch start available:
+200-row cap). MCP exposes start (single or batch), status, log and cancel;
+`gc` and the hidden worker entry point are CLI-only:
 [`velruna_job_start`](mcp.md).
 
 ## Lifecycle
@@ -41,7 +42,7 @@ velruna job gc --dry-run
 | `starting` | `job start` (parent) | The record exists and was read back; the worker has not confirmed yet |
 | `running` | the worker | Written **before** the command is executed |
 | `done` | the worker | The command exited with status 0 |
-| `failed` | the worker | Non-zero exit, a start failure, a timeout, or a lost worker context |
+| `failed` | the worker, or `job cancel --force` on a lost record | Non-zero exit, a start failure, a timeout, a lost worker context, or a forced cancel with no process left to kill |
 | `cancelled` | the worker or `job cancel --force` | The process group was terminated |
 | `lost` | nobody — derived on read | The stored state is `starting`/`running` but the pulse stopped |
 
@@ -104,7 +105,7 @@ sandbox.
 |---|---|
 | `--cwd PATH` | Working directory; default: the caller's current directory. It is resolved to an absolute, symlink-free path and must exist |
 | `--kind exec\|fetch` | Limiter class only, not behavior (default `exec`) |
-| `--timeout DURATION` | Kill the job after this long. The flag defaults to 30m; `--timeout 0` uses the configured default (`job_timeout_minutes`, 30m) |
+| `--timeout DURATION` | Kill the job after this long. The flag defaults to `0`, which uses `job_timeout_minutes` (30m); pass a duration to override it |
 | `--force` | Start even when a soft concurrency limit is exceeded (**only then** is the record marked `over_limit: true`), **and** start a second copy of an already active identical command instead of returning the existing id |
 | `--wait` | Do not return at `running`: poll until the job is terminal (or turns `lost`) and exit with its own code. A dedup hit waits for the active job instead of starting another |
 | `--json` | Print the result as JSON |
@@ -190,10 +191,13 @@ the violated limit; `--force` starts anyway and the record carries
 `over_limit: true`. The same `--force` also overrides the idempotency check: one
 word means "I know what I am doing" for both gates.
 
-Active means stored `starting` or `running` — including a job a reader now
-shows as `lost`. A crashed run therefore keeps its slot until its record is
-changed or removed by an administrator; `job gc` does not touch it (see
-[Retention](#retention-and-gc)). `--force` is the way to start beside it.
+Active means stored `starting` or `running` **with a fresh pulse**: `starting`
+inside the 60 s never-started window, `running` while its heartbeat is younger
+than six intervals. A record whose pulse stopped (`lost`) stops counting toward
+the limits by itself, but it is not garbage-collected — it stays in the index
+as the journal of the crashed run (see [Retention](#retention-and-gc)). Remove
+it only when you are sure the command is gone. `--force` is the way to start
+beside a still-fresh job at the limit.
 
 The counts are read before the write, so two starts racing at the limit
 boundary can both observe a free slot.
@@ -214,10 +218,27 @@ writes `cancelled`. A cancel on an already-terminal job is refused.
 pid, its start time (where the platform exposes one) and that the process is
 the `velruna job __run` wrapper. The recorded pid is the wrapper, not the
 user's command; the wrapper owns the kill. On a mismatch nothing is killed and
-the reason is returned. After verification the wrapper's process group is
+the reason is returned. `--force` also refuses when the record names **another
+host**: a pid is only meaningful on the machine that recorded it, and the store
+is shared. When the platform cannot expose the process start time or command
+line (for example macOS without `/proc`), verification is reported as
+unavailable and the forced cancel refuses rather than risk killing an unrelated
+pid. After verification the wrapper's process group is
 signalled (SIGTERM, then SIGKILL after 10 s), the wrapper forwards the signal
 to the command's own process group, and the job is recorded as `cancelled` if
 no terminal write landed first.
+
+**Lost records.** If the pulse stopped, there is no process to verify: a forced
+cancel closes the record as `failed` and says so. A cooperative cancel on a
+lost job only sets the flag — the worker may be gone and may never read it, and
+the message says that honestly.
+
+**A command that cannot be killed.** If the command ignores both SIGTERM and
+SIGKILL (for example an uninterruptible-sleep process), the wrapper can outlive
+the cancel grace. The forced cancel kills the verified wrapper and records
+`cancelled`, so the record reads as stopped while the command may survive in
+its own process group. Check the process table if the machine still looks busy;
+this needs a process the OS refuses to kill, not a normal build.
 
 **Cancel against finish.** This is resolved by the single terminal write:
 `FinishJob` is idempotent and refuses to rewrite a terminal record. A
@@ -266,18 +287,25 @@ the per-segment hashes in `log_doc_hashes`; `final_doc_hash` (shown as
 `doc_hash`) is the last non-empty one. A failed consolidation is reported in
 the job's `error`; the chunks are kept, because they are then the only copy.
 
-`job log <id>` prefers the consolidated document and falls back to live chunks
-while the job is running:
+`job log <id>` reads the consolidated segment documents in production order;
+while the job runs it reads live chunks, and with no consolidated document yet
+it falls back to them:
 
 | Flag | Meaning |
 |---|---|
 | `--grep S` | Keep lines containing `S` (case-insensitive) |
 | `--lines N` | Last N lines after filtering; default 50, `0` = all |
-| `--segment N` | Read one live segment; ignored once the final document exists |
+| `--segment N` | Read one segment: a live segment while the job runs, a consolidated segment document afterwards; omitted reads every segment in order |
 
 Because consolidation is per segment, a multi-segment job (over 8 MiB of
-output by default) has several documents. `job log` reads the final one;
-earlier documents are addressable by the hashes stored in the job record.
+output by default) has several documents; `job log` reads all of them in order,
+and `--segment N` selects one. A segment that was never consolidated (its
+consolidation failed) is read from its live chunks, and the answer says so in
+`note` — the durable document does not exist for it. When a consolidated
+document had to keep only its head and tail (`log_truncated`), the answer says
+that too, instead of presenting the two halves as the whole log. A live read is
+capped at 10 000 chunks; when the cap is hit the answer says the tail may be
+missing.
 
 ## Retention and GC
 
@@ -293,39 +321,50 @@ velruna job gc             # delete
 
 Only `done`, `failed` and `cancelled` records are candidates. A `starting` or
 `running` record is never removed automatically: it is the journal of work in
-flight, and a `lost` record is still stored as one of those. Such a record
-must be deleted by a store administrator if it should stop counting toward the
-limits.
+flight. A terminal record whose chunks are not fully consolidated is also kept
+— it is the proof that those chunks are the only copy of that output. A record
+closed by `cancel --force` (or one whose worker vanished before its final
+write) reports no log counters of its own, so it is treated as unconsolidated
+too: GC never guesses that its chunks are redundant. A `lost`
+record stops counting toward the limits once its pulse is stale, but it is not
+removed automatically; an administrator deletes it only when the command is
+certainly gone.
 
 `job_log_keep_days: 0` has a second meaning: after a successful consolidation
 the worker deletes that job's live chunks immediately instead of waiting for a
 sweep. Chunks are kept if consolidation failed.
 
 Deleting the job record does not delete its output: consolidated documents
-live in the docs index and follow `docs_ttl_days`. A sweep processes at most
+live in the docs index and follow `docs_ttl_days`. A log index is deleted only
+when every job with chunks in it has all segments consolidated; that check runs
+before records are pruned, so pruning can never turn a partially consolidated
+job into an orphaned chunk. A sweep processes at most
 1000 records, so run it repeatedly if a large backlog accumulates.
 
 ## Platforms
 
-| Platform | Start / detach | Cancel | Extra verification |
+| Platform | Start / detach | Cooperative cancel | `cancel --force` |
 |---|---|---|---|
-| Linux, macOS | Worker in its own session (`setsid`); command in its own process group | SIGTERM to the group, SIGKILL after the grace | pid, pid start time, wrapper command line |
-| Windows | Worker detached (`DETACHED_PROCESS`); no process groups | `taskkill /T` for the tree, `/F` on the hard pass | pid liveness only — start time and command line are not exposed |
+| Linux | Worker in its own session (`setsid`); command in its own process group | Sets the flag; the worker reads it on its pulse and signals the group (SIGTERM, then SIGKILL) | Verified: pid, pid start time, wrapper command line |
+| macOS | Worker in its own session (`setsid`); command in its own process group | Sets the flag; the worker reads it on its pulse and signals the group | Refused: there is no procfs, so the pid's start time and command line cannot be checked |
+| Windows | Worker detached (`DETACHED_PROCESS`); no process groups | Sets the flag; the worker reads it on its pulse and stops the tree with `taskkill /T` | Refused: start time and command line are not exposed |
 
 Liveness is pulse-based on every platform, so `lost` means the same thing
-everywhere. On Windows a forced cancel cannot prove that a reused pid is still
-the same process; the liveness check is the remaining guard.
+everywhere. A forced cancel only kills what it can prove is still this wrapper:
+where the platform cannot supply a start time and command line (macOS, Windows),
+it refuses instead of risking a reused pid. There the cooperative `job cancel`
+(the flag the worker reads on its pulse) is the way to stop a job.
 
 ## Failure matrix
 
 | Failure | Stored state | What a reader sees | Recovery |
 |---|---|---|---|
 | Store not writable before start | no record (or a `starting` row if the create succeeded but the read-back failed) | `refused`, no process ran; a preflight failure says the job was NOT started | Fix the store and retry. A leftover `starting` row becomes `lost` after 60 s |
-| Store fails after `running` | `running`, pulse stops | log chunks may have `seq` gaps; `heartbeat_age_s` grows; after six intervals `lost` | The command keeps running; nothing retries the log. If the store returns before exit, the pulse resumes and `lost` disappears |
+| Store fails after `running` | `running`, pulse stops | log chunks may have `seq` gaps; `heartbeat_age_s` grows; after six intervals `lost` | The command keeps running; nothing retries the log. New output is dropped and counted in `dropped_chars` when the writer queue fills, so the command itself is not blocked. If the store returns before exit, the pulse resumes and `lost` disappears |
 | Store fails at finish | `running`; the terminal write never landed | `lost`; no exit code; `doc_hash` may be empty | Nothing retries it. Consolidated documents may exist, but the record does not name them; chunks are kept |
-| Log consolidation fails | Terminal state from the exit code; `error` names the consolidation failure | Exit code present; `doc_hash` points at the last successful segment | Chunks are kept even with `job_log_keep_days: 0`; read them or re-run |
-| Worker killed with SIGKILL | `running`, pulse stops | `lost`, no exit code | The command is in its own process group and may keep running orphaned. `cancel --force` cannot verify a dead pid and refuses; an administrator must remove the record |
-| Host reboot | `running` | `lost`; the command is gone | Same as above. The record still occupies a concurrency slot until removed |
+| Log consolidation fails | Terminal state from the exit code; `error` names the consolidation failure | Exit code present; `doc_hash` points at the last successful segment | Chunks are kept even with `job_log_keep_days: 0`; `job log` reads the unconsolidated segment from its live chunks and says so; the record is not pruned until every segment is consolidated. Re-run or consolidate manually |
+| Worker killed with SIGKILL | `running`, pulse stops | `lost`, no exit code | The command is in its own process group and may keep running orphaned. While the record still has a fresh pulse, `cancel --force` refuses (it cannot verify a dead pid); once the record renders `lost`, a forced cancel closes it as `failed` (there is no process left to kill) and says so |
+| Host reboot | `running` | `lost`; the command is gone | The record stops counting toward limits once the pulse is stale; it is not pruned automatically, so remove it when you are sure the command is gone |
 | Cancel against finish | Whichever terminal write lands first | `cancelled` if the flag was seen before `FinishJob`; otherwise `done`/`failed` | Check `exit_code` and `finished_at`; a forced cancel can win the race |
 | Duplicate start | The existing active row | `deduped: true` + `busy: true`, same id, CLI exit `2` (without `--wait`), no new process or slot | `--wait` to get the result, `--force` to start a second copy; after the job is terminal a new start creates a new job |
 | Spawn fails | `failed` with `error: spawn: ...` (worker not started) or `error: start "...": ...` (worker could not launch the command; no `exit_code`) | No command ran | Fix the executable or permissions and retry; with `--wait` both answer exit 1 |
@@ -343,9 +382,11 @@ The store user needs write access to the jobs and job-log indices, plus read
 access to the docs index for log consolidation. Replica counts follow
 `index_replicas` like every other velruna index.
 
-`velruna job __run` is the worker entry point. It is hidden and reads its spec
-from stdin; it is not a public interface and refuses an empty, malformed or
-oversized (over 64 KiB) payload.
+`velruna job __run <job-id>` is the worker entry point. It is hidden, spawned by
+`job start`, and reads its spec from stdin (never argv or the environment, which
+would leak the command line into `ps`). The id in argv lets a forced cancel
+prove the pid still belongs to this wrapper. It is not a public interface and
+refuses an empty, malformed or oversized (over 64 KiB) payload.
 
 ## Configuration
 
@@ -362,7 +403,7 @@ them. `0` is a deliberate "off" where the table says so, not a missing value.
 | `job_log_max_total_bytes` | 33554432 (32 MiB) | Cap on all live chunks of one job; `0` = unlimited |
 | `job_heartbeat_seconds` | 5 | Pulse interval; at least 1; six missed pulses render `lost` |
 | `job_start_grace_ms` | 500 | How long `start` waits for `running`; `0` keeps the default |
-| `job_timeout_minutes` | 30 | Default timeout; at least 1. The CLI `--timeout` flag defaults to 30m, so pass `--timeout 0` (MCP `timeout_s: 0`) to let this key decide |
+| `job_timeout_minutes` | 30 | Default timeout; at least 1. The CLI `--timeout` flag defaults to `0` = use this key (MCP `timeout_s: 0` does the same) |
 | `job_max_exec` | 2 | Soft limit on active `exec` jobs |
 | `job_max_fetch` | 4 | Soft limit on active `fetch` jobs |
 | `job_max_total` | 6 | Soft limit on all active jobs |
@@ -375,12 +416,24 @@ The same defaults are listed in [docs/setup.md](setup.md#async-jobs-and-worksets
 
 - No restart, retry or supervision after the worker dies. A job is one
   process lifecycle.
-- A forced cancel verifies and signals the wrapper, so a wrapper killed with
-  SIGKILL cannot be cancelled; its command may survive and its record cannot
-  be transitioned by the CLI.
-- A `lost` record is not garbage-collected and still occupies a limit slot
-  until an administrator removes it.
+- A forced cancel verifies and signals the wrapper on the **recording host**;
+  it refuses a foreign host and refuses when the platform cannot expose the pid
+  start time/command line. A wrapper killed with SIGKILL cannot be cancelled; a
+  forced cancel on its `lost` record closes the record as `failed` without
+  killing anything.
+- A `lost` record stops counting toward the limits once its pulse is stale, but
+  it is not garbage-collected; remove it when the command is certainly gone.
+  The same applies to a record closed by `cancel --force`: it carries no log
+  counters of its own, so GC keeps it (and any log index it points into) until
+  an administrator removes it.
 - The idempotency check is not atomic; two simultaneous starts of the same
   command can both run.
 - Output longer than one segment is split into several documents; `job log`
-  reads the final one.
+  reads all of them in order, and a live read is capped at 10 000 chunks (the
+  answer says when the tail may be missing).
+- A segment holding 10 000 or more live chunks hits the consolidation read cap
+  (also the OpenSearch result window) and is **not** consolidated: the worker
+  records the failure and keeps the chunks, so nothing is lost, but the
+  document is not durable. This needs a segment far larger than the 8 MiB
+  default (rotation off plus a very large `job_log_max_total_bytes`); lower
+  `job_log_segment_bytes` so each segment holds fewer chunks.

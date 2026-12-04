@@ -214,12 +214,20 @@ func (c *Client) RequestJobCancel(ctx context.Context, id string) (*model.Job, e
 // counters, and a future field must not force every caller to re-read the
 // argument order.
 //
-// LogDocHashes lists the consolidated segment documents in production order;
-// FinalDocHash is the last non-empty one (empty output has none).
+// LogDocHashes has one entry per closed segment, indexed by segment number,
+// with an empty string marking a segment whose consolidation failed (its chunks
+// are the only copy of that output). FinalDocHash is the last non-empty entry
+// (empty output has none); the reader maps segment -> document by index, so a
+// compacted list would mis-address every segment after a gap.
 type JobFinish struct {
-	State        model.JobState
-	ExitCode     *int
-	Error        string
+	State    model.JobState
+	ExitCode *int
+	Error    string
+	// StatsKnown says this caller is the worker and the log counters below are
+	// its own measurement. A caller that does not know them (a forced cancel)
+	// leaves it false: the counters already in the record are then preserved
+	// and the record is not mistaken for a job that wrote nothing.
+	StatsKnown   bool
 	FinalDocHash string
 	LogSegments  int
 	LogBytes     int64
@@ -251,13 +259,18 @@ func (c *Client) FinishJob(ctx context.Context, id string, f JobFinish) (*model.
 		job.ExitCode = f.ExitCode
 		job.Error = f.Error
 		job.TimedOut = f.TimedOut
-		job.FinalDocHash = f.FinalDocHash
-		job.LogSegments = f.LogSegments
-		job.LogBytes = f.LogBytes
-		job.DroppedChars = f.DroppedChars
-		job.StreamErrors = f.StreamErrors
-		job.LogTruncated = f.LogTruncated
-		job.LogDocHashes = f.LogDocHashes
+		if f.StatsKnown {
+			// The worker's own measurement: replace whatever an older (or
+			// foreign) finish left behind.
+			job.LogFinal = true
+			job.FinalDocHash = f.FinalDocHash
+			job.LogSegments = f.LogSegments
+			job.LogBytes = f.LogBytes
+			job.DroppedChars = f.DroppedChars
+			job.StreamErrors = f.StreamErrors
+			job.LogTruncated = f.LogTruncated
+			job.LogDocHashes = f.LogDocHashes
+		}
 		job.FinishedAt = jobTimePtr(f.At)
 		job.HeartbeatAt = f.At
 		return nil
@@ -725,7 +738,7 @@ func (c *Client) logIndexDeletable(ctx context.Context, index string) (bool, err
 			}
 			return false, err
 		}
-		if model.ActiveJobState(job.State) || job.FinalDocHash == "" {
+		if model.ActiveJobState(job.State) || !job.LogConsolidated() {
 			return false, nil
 		}
 	}
@@ -859,6 +872,12 @@ func (c *Client) PruneTerminalJobs(ctx context.Context, olderThan time.Time, dry
 			continue
 		}
 		if job.FinishedAt == nil || !job.FinishedAt.Before(olderThan) {
+			continue
+		}
+		// The record is the proof that its chunks are redundant. Pruning a
+		// partially consolidated job would leave the unconsolidated segment's
+		// chunks as the only copy, with nothing left to point at them.
+		if !job.LogConsolidated() {
 			continue
 		}
 		id := hit.ID

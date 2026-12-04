@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"os/exec"
 	"reflect"
 	"runtime"
+	"strings"
 	"syscall"
 
 	"github.com/NemoNobody/velruna/internal/job"
@@ -23,14 +25,17 @@ type jobSpawnFunc func(spec *job.Spec) (<-chan error, error)
 // spawnJobProcess is the production spawner. Tests swap it out.
 var spawnJobProcess jobSpawnFunc = spawnDetachedWorker
 
-// spawnDetachedWorker starts `velruna job __run` in its own session and feeds
-// it the spec over a pipe.
+// spawnDetachedWorker starts `velruna job __run <id>` in its own session and
+// feeds it the spec over a pipe.
 //
-// The payload is written before Start: a pipe buffer holds it (the spec is a
-// few hundred bytes), so the child never blocks on a writer that has not been
-// started yet. The child's stdout/stderr stay nil (= /dev/null) because when
-// the parent is the MCP server those descriptors carry JSON-RPC frames, and a
-// single stray write from a job would corrupt the protocol stream.
+// The payload is marshalled up front (so a validation, marshal or size error
+// refuses the spawn before the worker starts), then written only after Start:
+// the spec may be larger than the OS pipe buffer (MaxSpecBytes is 64 KiB, a
+// pipe holds a few KiB), and writing before a reader exists would block
+// forever. The worker's stderr is captured (not inherited): in the MCP case
+// the parent's descriptors carry JSON-RPC frames, and a stray write would
+// corrupt the protocol stream — but the parent still needs the pre-running
+// error text, not just "exit status 1".
 func spawnDetachedWorker(spec *job.Spec) (<-chan error, error) {
 	if spec == nil {
 		return nil, fmt.Errorf("spawn job: nil spec")
@@ -39,25 +44,24 @@ func spawnDetachedWorker(spec *job.Spec) (<-chan error, error) {
 	if err != nil {
 		return nil, fmt.Errorf("spawn job: locate executable: %w", err)
 	}
+
+	var buf bytes.Buffer
+	if err := job.WriteSpec(&buf, spec); err != nil {
+		return nil, err
+	}
+	raw := buf.Bytes()
+
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("spawn job: create stdin pipe: %w", err)
 	}
-	writeErr := job.WriteSpec(pw, spec)
-	closeErr := pw.Close()
-	if writeErr != nil {
-		_ = pr.Close()
-		return nil, writeErr
-	}
-	if closeErr != nil {
-		_ = pr.Close()
-		return nil, fmt.Errorf("spawn job: close spec pipe: %w", closeErr)
-	}
-
-	cmd := newWorkerCmd(exe)
+	cmd := newWorkerCmd(exe, spec.JobID)
 	cmd.Stdin = pr
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
 	if err := cmd.Start(); err != nil {
 		_ = pr.Close()
+		_ = pw.Close()
 		return nil, fmt.Errorf("spawn job: %w", err)
 	}
 	// The child owns its copy of the read end now; keeping ours open would
@@ -65,17 +69,44 @@ func spawnDetachedWorker(spec *job.Spec) (<-chan error, error) {
 	_ = pr.Close()
 
 	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
+	go func() {
+		_, werr := pw.Write(raw)
+		cerr := pw.Close()
+		exited <- workerSpawnError(werr, cerr, cmd.Wait(), stderrBuf.String())
+	}()
 	return exited, nil
+}
+
+// workerSpawnError folds the deferred spec write/close errors, the worker's
+// exit status and its captured stderr into the single error the parent reads
+// off the exited channel. A short spec write is the worker's own failure: the
+// parent reports "worker exited before running" plus this reason.
+func workerSpawnError(writeErr, closeErr, waitErr error, stderr string) error {
+	var runErr error
+	switch {
+	case writeErr != nil:
+		runErr = fmt.Errorf("spawn job: write spec: %w", writeErr)
+	case closeErr != nil:
+		runErr = fmt.Errorf("spawn job: close spec pipe: %w", closeErr)
+	default:
+		runErr = waitErr
+	}
+	if runErr != nil {
+		if msg := strings.TrimSpace(stderr); msg != "" {
+			runErr = fmt.Errorf("%w: %s", runErr, msg)
+		}
+	}
+	return runErr
 }
 
 // newWorkerCmd builds the detached worker command. Stdout and Stderr are left
 // nil on purpose: os/exec connects them to the null device, and inheriting the
 // parent's descriptors would let one stray write from a job corrupt the MCP
-// server's JSON-RPC stream. The invariant has its own test, because a spawn that
-// looks fine on a CLI run is exactly the one that breaks the server.
-func newWorkerCmd(exe string) *exec.Cmd {
-	cmd := exec.Command(exe, "job", "__run")
+// server's JSON-RPC stream. The spawner overrides Stderr with a buffer to
+// capture pre-running failures. The invariant has its own test, because a
+// spawn that looks fine on a CLI run is exactly the one that breaks the server.
+func newWorkerCmd(exe, jobID string) *exec.Cmd {
+	cmd := exec.Command(exe, "job", "__run", jobID)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	detachJobProcess(cmd)
@@ -104,12 +135,14 @@ func detachJobProcess(cmd *exec.Cmd) {
 }
 
 // jobRunCmd is the hidden worker entry point. It writes nothing to stdout: in
-// the MCP case that stream is the JSON-RPC channel.
+// the MCP case that stream is the JSON-RPC channel. The job id is carried on
+// the command line (not only in the spec) so `cancel --force` can verify the
+// worker process by argv, matching the stored CmdPrefix.
 func jobRunCmd() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:    "__run",
+		Use:    "__run <id>",
 		Hidden: true,
-		Args:   cobra.NoArgs,
+		Args:   cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
 			spec, err := job.ReadSpec(os.Stdin)
 			if err != nil {

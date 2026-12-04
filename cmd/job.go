@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -325,9 +326,10 @@ func startJob(ctx context.Context, api jobAPI, cfg *config.Config, req jobStartR
 		// The record exists and no command ran: say so instead of leaving a
 		// `starting` row for the pulse to call lost a minute later.
 		_, _ = api.FinishJob(ctx, id, client.JobFinish{
-			State: model.JobFailed,
-			Error: "spawn: " + err.Error(),
-			At:    time.Now().UTC(),
+			State:      model.JobFailed,
+			Error:      "spawn: " + err.Error(),
+			StatsKnown: true, // no worker ran, so nothing was captured
+			At:         time.Now().UTC(),
 		})
 		return jobStartResult{
 			ID:        id,
@@ -417,10 +419,11 @@ func awaitJobRunning(ctx context.Context, api jobAPI, id string, exited <-chan e
 					reason += ": " + werr.Error()
 				}
 				fin, ferr := api.FinishJob(ctx, id, client.JobFinish{
-					State:    model.JobFailed,
-					ExitCode: code,
-					Error:    reason,
-					At:       time.Now().UTC(),
+					State:      model.JobFailed,
+					ExitCode:   code,
+					Error:      reason,
+					StatsKnown: true, // the worker never executed the command
+					At:         time.Now().UTC(),
 				})
 				if ferr == nil {
 					j = fin
@@ -649,7 +652,6 @@ func jobStatusViewOf(j *model.Job, now time.Time) jobStatusView {
 		Cwd:             j.Cwd,
 		Argv:            j.Argv,
 		Masked:          j.Masked,
-		Stale:           j.Stale(now),
 		CreatedAt:       formatJobTime(j.CreatedAt),
 		ExitCode:        j.ExitCode,
 		Error:           j.Error,
@@ -662,9 +664,17 @@ func jobStatusViewOf(j *model.Job, now time.Time) jobStatusView {
 		CancelRequested: j.CancelRequested,
 		TimedOut:        j.TimedOut,
 	}
-	if j.HeartbeatAt.IsZero() {
-		v.NoPulse = true
-	} else {
+	// Stale and NoPulse describe liveness, which only an active record has. A
+	// terminal job's pulse stopped because it finished, not because it is lost;
+	// reporting it as stale would misread a cleanly finished job as abandoned.
+	// The pulse age is still meaningful for both, so it is kept.
+	if model.ActiveJobState(j.State) {
+		v.Stale = j.Stale(now)
+		if j.HeartbeatAt.IsZero() {
+			v.NoPulse = true
+		}
+	}
+	if !j.HeartbeatAt.IsZero() {
 		age := int(now.Sub(j.HeartbeatAt) / time.Second)
 		if age < 0 {
 			age = 0
@@ -813,56 +823,140 @@ func readJobLogText(ctx context.Context, api jobAPI, cfg *config.Config, id stri
 		return "", false, "", fmt.Errorf("job log: %w", err)
 	}
 	final := j.FinalDocHash != ""
-	var text string
+	var b strings.Builder
 	var chunks []model.JobLogChunk
-	segments := len(j.LogDocHashes)
-	if final {
-		// A long job is consolidated one document per segment. "The log" is all
-		// of them in order; an explicit --segment picks one. Reading only the
-		// last document silently hid everything before the rotation.
-		hashes := j.LogDocHashes
-		if len(hashes) == 0 {
-			hashes = []string{j.FinalDocHash}
+	liveCapped := false
+
+	// readChunks appends live chunks to the output. One segment is read at a
+	// time, so a chunk of an already-consolidated segment can never be picked
+	// up by mistake.
+	readChunks := func(segment int) error {
+		got, cerr := api.ReadJobLogChunks(ctx, id, segment, jobLogChunkReadLimit)
+		if cerr != nil {
+			return cerr
 		}
-		if segment >= 0 {
-			if segment >= len(hashes) {
-				return "", true, fmt.Sprintf("segment %d does not exist: the job has %d segment(s) (0..%d)",
-					segment, len(hashes), len(hashes)-1), nil
-			}
-			hashes = hashes[segment : segment+1]
+		if len(got) == jobLogChunkReadLimit {
+			liveCapped = true
 		}
-		var b strings.Builder
+		for _, chunk := range got {
+			chunks = append(chunks, chunk)
+			b.WriteString(chunk.Text)
+		}
+		return nil
+	}
+	readDocs := func(hashes []string) error {
 		for _, hash := range hashes {
 			doc, derr := api.GetDocByHash(ctx, hash)
 			if derr != nil {
-				return "", true, "", fmt.Errorf("job log: read consolidated document %s: %w", hash, derr)
+				return fmt.Errorf("read consolidated document %s: %w", hash, derr)
 			}
 			for _, s := range doc.Sections {
 				b.WriteString(s.Text)
 			}
 		}
-		text = b.String()
+		return nil
+	}
+
+	// A long job is consolidated one document per segment. "The log" is all of
+	// them in order; an explicit --segment picks one. LogDocHashes is indexed by
+	// segment number (an empty entry means that segment was never consolidated),
+	// so a gap in the middle is read from its chunks instead of shifting every
+	// later segment by one.
+	hashes := j.LogDocHashes
+	if final && len(hashes) == 0 {
+		hashes = []string{j.FinalDocHash}
+	}
+	segments := len(hashes)
+	total := len(hashes)
+	if j.LogSegments > total {
+		total = j.LogSegments
+	}
+	var fromChunks []int
+
+	readSegment := func(i int) error {
+		if i < len(hashes) && hashes[i] != "" {
+			return readDocs(hashes[i : i+1])
+		}
+		fromChunks = append(fromChunks, i)
+		return readChunks(i)
+	}
+
+	if final {
+		if segment >= 0 {
+			switch {
+			case segment < total:
+				if derr := readSegment(segment); derr != nil {
+					return "", true, "", fmt.Errorf("job log: %w", derr)
+				}
+			default:
+				return "", true, fmt.Sprintf("segment %d does not exist: the job has %d segment(s) (0..%d)",
+					segment, total, total-1), nil
+			}
+		} else {
+			for i := 0; i < total; i++ {
+				if derr := readSegment(i); derr != nil {
+					return "", true, "", fmt.Errorf("job log: %w", derr)
+				}
+			}
+		}
 	} else {
-		var cerr error
-		chunks, cerr = api.ReadJobLogChunks(ctx, id, segment, jobLogChunkReadLimit)
-		if cerr != nil {
+		if cerr := readChunks(segment); cerr != nil {
 			return "", false, "", fmt.Errorf("job log: %w", cerr)
 		}
-		var b strings.Builder
-		for _, chunk := range chunks {
-			b.WriteString(chunk.Text)
-		}
-		text = b.String()
 	}
+	partialNote := ""
+	if len(fromChunks) > 0 {
+		partialNote = fmt.Sprintf("segment(s) %s were never consolidated; their text was read from live chunks, not durable documents",
+			joinInts(fromChunks))
+	}
+	// A consolidated document may itself be shorter than its segment (the
+	// head+tail store policy); without this note a reader would take the two
+	// halves as the whole log.
+	docTruncNote := ""
+	if final && j.LogTruncated {
+		docTruncNote = "a consolidated segment kept only its head and tail; the middle was dropped (log_truncated)"
+	}
+	text := b.String()
+
+	// A live read is capped at jobLogChunkReadLimit chunks; when the store
+	// returned exactly that many, the tail may have been cut silently. Say so
+	// instead of pretending the text is complete.
+	truncNote := ""
+	if liveCapped {
+		truncNote = jobLogTruncationNote()
+	}
+	combined := func(note string) string {
+		for _, part := range []string{partialNote, docTruncNote, truncNote} {
+			if part == "" {
+				continue
+			}
+			if note != "" {
+				note += "; "
+			}
+			note += part
+		}
+		return note
+	}
+
 	filtered := filterJobLogLines(text, grep, lines)
 	if filtered != "" {
-		return filtered, final, "", nil
+		return filtered, final, combined(""), nil
 	}
 	var bytes int64
 	for _, chunk := range chunks {
 		bytes += int64(len(chunk.Text))
 	}
-	return "", final, jobLogNote(j, cfg, final, segments, chunks, bytes, grep, time.Now().UTC()), nil
+	note := jobLogNote(j, cfg, final, segments, chunks, bytes, grep, time.Now().UTC())
+	return "", final, combined(note), nil
+}
+
+// joinInts renders segment numbers for a reader-facing note.
+func joinInts(xs []int) string {
+	parts := make([]string, len(xs))
+	for i, v := range xs {
+		parts[i] = strconv.Itoa(v)
+	}
+	return strings.Join(parts, ", ")
 }
 
 // jobLogNote explains an empty answer. Printing nothing reads as "the job wrote
@@ -901,6 +995,14 @@ func jobLogNote(j *model.Job, cfg *config.Config, final bool, segments int, chun
 	default:
 		return fmt.Sprintf("the streamed output is empty (%d chunk(s), %s)", len(chunks), jobHumanBytes(bytes))
 	}
+}
+
+// jobLogTruncationNote explains that a live read was cut at the chunk cap. It
+// is honest about the cut instead of silently dropping the tail (the store was
+// asked for every chunk, but the reader only got the first cap-full).
+func jobLogTruncationNote() string {
+	return fmt.Sprintf("the live log is longer than %d chunks; only the first %d are shown (the tail may be missing)",
+		jobLogChunkReadLimit, jobLogChunkReadLimit)
 }
 
 // jobHumanBytes renders a byte count for humans (KiB/MiB, one decimal).
@@ -947,11 +1049,12 @@ func cancelJob(ctx context.Context, api jobAPI, id string, force bool) (jobCance
 		if err != nil {
 			return jobCancelResult{}, fmt.Errorf("job cancel: %w", err)
 		}
-		return jobCancelResult{
-			ID:      id,
-			State:   string(j.EffectiveState(now)),
-			Message: "cancel requested; the worker terminates the process group on its next pulse",
-		}, nil
+		state := j.EffectiveState(now)
+		msg := "cancel requested; the worker terminates the process group on its next pulse"
+		if state == model.JobLost {
+			msg = "cancel requested, but the job is lost (its pulse stopped): the worker may be gone and may never read the flag"
+		}
+		return jobCancelResult{ID: id, State: string(state), Message: msg}, nil
 	}
 	j, err := api.GetJob(ctx, id)
 	if err != nil {
@@ -960,6 +1063,12 @@ func cancelJob(ctx context.Context, api jobAPI, id string, force bool) (jobCance
 	if model.TerminalJobState(j.State) {
 		return jobCancelResult{ID: id, State: string(j.State), Forced: true,
 			Message: "already terminal; nothing to kill"}, nil
+	}
+	// The store is shared across hosts, but a pid is only meaningful on the
+	// host that recorded it. Killing a pid on the wrong machine could hit an
+	// unrelated process there.
+	if j.Host != jobHost() {
+		return jobCancelResult{}, fmt.Errorf("job cancel --force: the job runs on host %q, not this host (%q); a pid is only meaningful on the host that recorded it", j.Host, jobHost())
 	}
 	if err := job.Terminate(j, jobCancelGrace); err != nil {
 		// A record whose pulse stopped has no process left to kill. Refusing
@@ -980,23 +1089,23 @@ func cancelJob(ctx context.Context, api jobAPI, id string, force bool) (jobCance
 			fmt.Errorf("job cancel --force: %w (nothing was killed)", err)
 	}
 	latest, gerr := api.GetJob(ctx, id)
-	if gerr == nil && model.ActiveJobState(latest.State) {
+	if gerr != nil {
+		return jobCancelResult{ID: id, State: string(j.EffectiveState(now)), Forced: true,
+			Message: "process group verified and terminated, but the record could not be read back; check job status"}, nil
+	}
+	if model.ActiveJobState(latest.State) {
 		fin, ferr := api.FinishJob(ctx, id, client.JobFinish{
 			State: model.JobCancelled,
 			Error: "canceled with --force",
 			At:    time.Now().UTC(),
 		})
-		if ferr == nil {
-			latest = fin
-		} else {
-			latest.State = model.JobCancelled
+		if ferr != nil {
+			return jobCancelResult{ID: id, State: string(latest.EffectiveState(time.Now().UTC())), Forced: true,
+				Message: "process group verified and terminated, but the terminal state could not be written; check job status"}, nil
 		}
+		latest = fin
 	}
-	state := string(model.JobCancelled)
-	if gerr == nil {
-		state = string(latest.EffectiveState(time.Now().UTC()))
-	}
-	return jobCancelResult{ID: id, State: state, Forced: true,
+	return jobCancelResult{ID: id, State: string(latest.EffectiveState(time.Now().UTC())), Forced: true,
 		Message: "process group verified and terminated"}, nil
 }
 
@@ -1214,8 +1323,14 @@ consolidated document is complete the moment the job finishes.`,
 			if err != nil {
 				fatalErr(err)
 			}
-			if text == "" && note != "" {
-				text = note + "\n"
+			// The note explains an empty answer, or (for a truncated live
+			// read) an answer whose tail was cut. Show it in both cases.
+			if note != "" {
+				if text != "" {
+					text += note + "\n"
+				} else {
+					text = note + "\n"
+				}
 			}
 			if _, err := io.WriteString(os.Stdout, text); err != nil {
 				fatalErr(err)
@@ -1227,7 +1342,7 @@ consolidated document is complete the moment the job finishes.`,
 	cmd.Flags().IntVar(&jobFlags.logLines, "lines", jobDefaultLogLines,
 		"print only the last N (matching) lines; 0 = all")
 	cmd.Flags().IntVar(&jobFlags.logSegment, "segment", -1,
-		"read one live segment (-1 = all)")
+		"read one segment (-1 = all): a live one while the job runs, a consolidated one afterwards")
 	return cmd
 }
 
@@ -1236,9 +1351,12 @@ func jobCancelCmd() *cobra.Command {
 		Use:   "cancel <id> [--force]",
 		Short: "Request cancellation of a job",
 		Long: `Without --force, set the cancel flag: the worker reads it on its next pulse
-and terminates the command's process group. With --force, verify the recorded
+and terminates the command's process group (this is the way to stop a job on a
+platform where --force cannot verify a pid). With --force, verify the recorded
 pid (pid, start time and command-line prefix) and terminate the group from this
-process; a mismatched pid or command line is refused and nothing is killed.`,
+process; a record from another host, a mismatched pid or command line, or a
+platform that cannot expose them is refused and nothing is killed. A forced
+cancel on a lost record closes it as failed.`,
 		Args: cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
 			cfg, err := config.LoadConfig()

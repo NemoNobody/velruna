@@ -72,6 +72,26 @@ func TestCollectSegmentConcatenatesChunks(t *testing.T) {
 	}
 }
 
+// TestCollectSegmentRefusesAFullChunkPage pins the no-silent-truncation rule: a
+// full result-window page cannot be proven complete (a size above 10000 is a raw
+// 400), so the segment is refused and the live chunks are kept.
+func TestCollectSegmentRefusesAFullChunkPage(t *testing.T) {
+	store := newFakeLogStore()
+	chunks := make([]model.JobLogChunk, collectChunkLimit)
+	for i := range chunks {
+		chunks[i] = model.JobLogChunk{JobID: "j1", Segment: 0, Seq: i + 1, Text: "x"}
+	}
+	store.chunks[0] = chunks
+
+	_, _, err := CollectSegment(context.Background(), store, "j1", 0, client.DefaultExecMaxBytes)
+	if err == nil || !strings.Contains(err.Error(), "or more") {
+		t.Fatalf("err = %v, want a refusal for a full chunk page", err)
+	}
+	if len(store.stored) != 0 {
+		t.Errorf("a partial segment was stored anyway: %v", keysOf(store.stored))
+	}
+}
+
 func TestCollectSegmentEmptyProducesEmptyHash(t *testing.T) {
 	store := newFakeLogStore()
 	store.chunks[0] = []model.JobLogChunk{

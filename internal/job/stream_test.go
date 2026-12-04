@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/NemoNobody/velruna/internal/model"
@@ -325,5 +326,126 @@ func TestStreamStoreErrorsDoNotFailTheJob(t *testing.T) {
 	}
 	if len(sink.snapshot()) != 0 {
 		t.Error("a failing sink stored chunks anyway")
+	}
+}
+
+// blockingSink blocks its first append until released, simulating a store that
+// is down. AppendJobLogChunk ignores ctx so the writer goroutine stays stuck
+// for the duration of the test (the append timeout never fires).
+type blockingSink struct {
+	mu      sync.Mutex
+	chunks  []model.JobLogChunk
+	release chan struct{}
+	blocked bool
+}
+
+func (b *blockingSink) AppendJobLogChunk(_ context.Context, chunk *model.JobLogChunk) error {
+	b.mu.Lock()
+	first := !b.blocked
+	b.blocked = true
+	b.mu.Unlock()
+	if first {
+		<-b.release
+	}
+	b.mu.Lock()
+	b.chunks = append(b.chunks, *chunk)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *blockingSink) snapshot() []model.JobLogChunk {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]model.JobLogChunk, len(b.chunks))
+	copy(out, b.chunks)
+	return out
+}
+
+// TestStreamWriteDoesNotBlockOnSlowStore pins the async-sink fix: a Write must
+// return immediately even when the store is stuck, and the overflow (chunks the
+// store could not keep up with) must be counted in Dropped rather than blocking
+// the command's output copier.
+func TestStreamWriteDoesNotBlockOnSlowStore(t *testing.T) {
+	sink := &blockingSink{release: make(chan struct{})}
+	s := NewStreamer(StreamOptions{
+		JobID:           "j1",
+		Sink:            sink,
+		ChunkBytes:      256,
+		RedactTailBytes: 64,
+	})
+	// Small chunks keep this test about the write path, not the CPU cost of
+	// redaction: 33 chunks overflow the 16-slot queue, yet the redaction work
+	// stays well inside the budget even under the race detector.
+	input := []byte(strings.Repeat("hello world\n", 684))
+
+	start := time.Now()
+	n, err := s.Write(input)
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	// The store is stuck (its append blocks forever), yet Write must return
+	// well before a single append timeout: the append happens on the writer
+	// goroutine, not under Write's lock.
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Write blocked for %s on a stuck store; it must return immediately", elapsed)
+	}
+	if n != len(input) {
+		t.Fatalf("Write = %d, want %d", n, len(input))
+	}
+	if got := s.Stats().Dropped; got == 0 {
+		t.Fatalf("overflow drops were not counted: stats=%+v", s.Stats())
+	}
+
+	// Unblock the store and drain; the writer must flush what it held and stop.
+	close(sink.release)
+	if err := s.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+}
+
+// TestCollectBudgetCoversRedactionInflatedSegment pins the consolidation-budget
+// fix: a segment whose stored text grew past the raw rotation threshold (via
+// redaction markers) must fit within collectMaxBytes, so it is not falsely
+// reported as truncated.
+func TestCollectBudgetCoversRedactionInflatedSegment(t *testing.T) {
+	sink := &fakeSink{}
+	const segBytes int64 = 100
+	chunkBytes := 16
+	tailBytes := 1024
+	s := NewStreamer(StreamOptions{
+		JobID:           "j1",
+		Sink:            sink,
+		ChunkBytes:      chunkBytes,
+		RedactTailBytes: tailBytes,
+		SegmentBytes:    segBytes,
+	})
+	// Credential-shaped spans redact to a marker longer than the raw value, so
+	// the stored text outgrows the raw bytes.
+	input := strings.Repeat("password=hunter2 ", 12)
+	if _, err := s.Write([]byte(input)); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := s.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	budget := collectMaxBytes(segBytes, int64(chunkBytes), int64(tailBytes))
+	sawInflated := false
+	for _, seg := range s.ClosedSegments() {
+		stored := 0
+		for _, c := range sink.snapshot() {
+			if c.Segment == seg {
+				stored += len(c.Text)
+			}
+		}
+		if int64(stored) > budget {
+			t.Errorf("segment %d stores %d bytes, exceeding the consolidation budget %d", seg, stored, budget)
+		}
+		if int64(stored) > segBytes {
+			sawInflated = true
+		}
+	}
+	if !sawInflated {
+		t.Error("no segment's stored text exceeded the raw threshold; redaction inflation is not exercised")
 	}
 }

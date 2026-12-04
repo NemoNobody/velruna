@@ -13,7 +13,10 @@ import (
 )
 
 // collectChunkLimit bounds one segment's chunk read. A default segment holds
-// roughly 128 chunks; the headroom covers a config with smaller chunks.
+// roughly 128 chunks; the headroom covers a config with smaller chunks. The read
+// stays at the OpenSearch result window (10000): a `from+size` above it is a raw
+// 400, so the cap is DETECTED from a full page (a segment with 10000 or more
+// chunks is refused rather than consolidated without its tail).
 const collectChunkLimit = 10000
 
 // JobLogStore is the slice of *client.Client that consolidation needs. Narrow
@@ -40,6 +43,13 @@ func CollectSegment(ctx context.Context, store JobLogStore, jobID string, segmen
 	chunks, err := store.ReadJobLogChunks(ctx, jobID, segment, collectChunkLimit)
 	if err != nil {
 		return "", false, fmt.Errorf("collect job log: %w", err)
+	}
+	if len(chunks) >= collectChunkLimit {
+		// A full page cannot be proven complete (the next chunk may exist, and a
+		// size above the result window is a 400). Refuse instead of storing a
+		// document that silently lacks its tail: the error keeps the live chunks
+		// (and the record) alive for a later read or a config fix.
+		return "", false, fmt.Errorf("collect job log: segment %d has %d or more chunks; not consolidating, the live chunks are kept (lower job_log_segment_bytes so a segment holds fewer chunks)", segment, collectChunkLimit)
 	}
 	var b strings.Builder
 	for _, chunk := range chunks {

@@ -104,6 +104,7 @@ func buildJobsProperties() map[string]interface{} {
 		"timed_out":          map[string]interface{}{"type": "boolean"},
 		"log_segments":       map[string]interface{}{"type": "integer"},
 		"log_bytes":          map[string]interface{}{"type": "long"},
+		"log_final":          map[string]interface{}{"type": "boolean"},
 		"dropped_chars":      map[string]interface{}{"type": "long"},
 		"stream_errors":      map[string]interface{}{"type": "integer"},
 		"log_truncated":      map[string]interface{}{"type": "boolean"},

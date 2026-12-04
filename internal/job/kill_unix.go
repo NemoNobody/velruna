@@ -119,9 +119,12 @@ func setProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-// SignalGroup signals the whole process group led by pid. The wrapper is a
-// session leader (Setsid), so its pgid equals its pid, and a negative pid
-// reaches the command and every child it spawned.
+// SignalGroup signals the process group led by pid. The wrapper is a
+// session leader (Setsid), so its pgid equals its pid; a negative pid reaches
+// the wrapper's group. The command runs in its OWN group (setProcessGroup), so
+// it is not in the wrapper's group: the wrapper forwards the signal to it (see
+// terminateGroup). `cancel --force` signals the wrapper, not the command group
+// directly.
 func SignalGroup(pid int, hard bool) error {
 	sig := syscall.SIGTERM
 	if hard {

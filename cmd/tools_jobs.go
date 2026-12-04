@@ -55,11 +55,11 @@ type jobLogInput struct {
 
 type jobLogOutput struct {
 	ID      string `json:"id" jsonschema:"job id"`
-	Final   bool   `json:"final" jsonschema:"true when the text came from the consolidated final document instead of live chunks"`
-	Segment *int   `json:"segment,omitempty" jsonschema:"segment that was read (live chunks only)"`
+	Final   bool   `json:"final" jsonschema:"true when the text came from the consolidated segment documents instead of live chunks"`
+	Segment *int   `json:"segment,omitempty" jsonschema:"segment that was read (a live one while the job runs, a consolidated one afterwards)"`
 	Lines   int    `json:"lines" jsonschema:"number of lines in text"`
 	Text    string `json:"text" jsonschema:"the requested tail (possibly filtered)"`
-	Note    string `json:"note,omitempty" jsonschema:"why text is empty (e.g. the live stream is still buffering its redaction window)"`
+	Note    string `json:"note,omitempty" jsonschema:"why text is empty or short: the live stream is still buffering its redaction window, a live read hit the chunk cap, or a segment was never consolidated and its text came from live chunks"`
 }
 
 type jobCancelInput struct {
@@ -383,10 +383,12 @@ func registerJobTools(srv *mcp.Server, s *mcpServer) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "velruna_job_log",
-		Description: "Read a job's output: the consolidated final document once it " +
+		Description: "Read a job's output: the consolidated segment documents once it " +
 			"finished (final=true), otherwise the live chunks of a running job. " +
 			"grep filters lines case-insensitively before the tail is taken; lines " +
-			"defaults to 50. segment reads one live segment. The output never " +
+			"defaults to 50. segment reads one segment (a live one while the job runs, " +
+			"a consolidated one afterwards). A live read is capped at 10000 chunks; " +
+			"when the cap is hit, note says the tail may be missing. The output never " +
 			"enters the tool answer beyond the requested tail.",
 	}, s.jobLog)
 
@@ -395,7 +397,9 @@ func registerJobTools(srv *mcp.Server, s *mcpServer) {
 		Description: "Cancel a job. Without force this sets a flag the worker reads on " +
 			"its next pulse and uses to terminate the command's process group. With " +
 			"force it verifies the recorded pid, pid start time and command-line " +
-			"prefix and terminates the group from this process; a mismatched pid or " +
-			"command line is refused and nothing is killed.",
+			"prefix and terminates the group from this process; it refuses a record " +
+			"from another host, a mismatched pid or command line, and a platform that " +
+			"cannot expose the start time/command line (nothing is killed). A forced " +
+			"cancel on a lost record closes it as failed.",
 	}, s.jobCancel)
 }
