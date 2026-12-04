@@ -189,24 +189,27 @@ func (c *Client) RequireWorksetV2(ctx context.Context) error {
 		return nil
 	}
 	key := "worksets-schema|" + c.storeKey() + "|" + c.worksetsIndex()
-	gate := infraGate(key)
-	gate.mu.Lock()
-	decided := gate.done
-	gate.mu.Unlock()
-	if !decided {
-		return fmt.Errorf("%w: the worksets store at %s did not answer the schema check "+
-			"(unreachable or unparsable mapping): check opensearch_url and the network, then retry; "+
-			"v2 commands fail closed meanwhile, v1 commands keep working", ErrWorksetV2, c.endpointLabel())
-	}
-	if worksetSchemaRefusalReadOnly(key) {
+	switch worksetSchemaRefusalKind(key) {
+	case worksetSchemaRefusalBlock:
 		// The cluster is write-protected on purpose: a mapping grant cannot help.
 		return fmt.Errorf("%w: the worksets store at %s is read-only (the cluster refused the schema marker with "+
 			"a read-only block): clear the block on %s or point at a writable store; "+
 			"v1 commands keep working without the v2 fields", ErrWorksetV2, c.endpointLabel(), c.worksetsIndex())
+	case worksetSchemaRefusalRead:
+		// The mapping GET itself was refused: the role cannot READ the mapping, so
+		// a mapping-write grant would not help.
+		return fmt.Errorf("%w: the worksets store at %s cannot take schema v2: the mapping read was refused; "+
+			"grant mapping read on %s (indices:admin/mappings/get) or check the role; "+
+			"v1 commands keep working without the v2 fields", ErrWorksetV2, c.endpointLabel(), c.worksetsIndex())
+	case worksetSchemaRefusalWrite:
+		return fmt.Errorf("%w: the worksets store at %s cannot take schema v2: the schema marker could not be confirmed "+
+			"or written; grant mapping write on %s (indices:admin/mappings:write) or check the role; "+
+			"v1 commands keep working without the v2 fields", ErrWorksetV2, c.endpointLabel(), c.worksetsIndex())
+	default:
+		return fmt.Errorf("%w: the worksets store at %s did not answer the schema check "+
+			"(unreachable or unparsable mapping): check opensearch_url and the network, then retry; "+
+			"v2 commands fail closed meanwhile, v1 commands keep working", ErrWorksetV2, c.endpointLabel())
 	}
-	return fmt.Errorf("%w: the worksets store at %s cannot take schema v2: the schema marker could not be confirmed "+
-		"or written; grant mapping write on %s (indices:admin/mappings:write) or check the role; "+
-		"v1 commands keep working without the v2 fields", ErrWorksetV2, c.endpointLabel(), c.worksetsIndex())
 }
 
 // reconcileWorksetSchema performs the version check and, when the stored marker
@@ -216,8 +219,9 @@ func (c *Client) RequireWorksetV2(ctx context.Context) error {
 //
 // The returned bool is "v2 writes are safe". A newer marker is an error for
 // every caller; an unreadable or refused marker is not an error (v1 must keep
-// working) but marks the gate unreadable, which RequireWorksetV2 treats as a
-// fail-closed v2 refusal.
+// working) but records a refusal, which RequireWorksetV2 treats as a fail-closed
+// v2 refusal. Failures are recorded but never cached: a grant or an unblock may
+// land mid-process, so the next call re-checks.
 func (c *Client) reconcileWorksetSchema(ctx context.Context) (bool, error) {
 	key := "worksets-schema|" + c.storeKey() + "|" + c.worksetsIndex()
 	gate := infraGate(key)
@@ -240,11 +244,11 @@ func (c *Client) reconcileWorksetSchema(ctx context.Context) (bool, error) {
 		clearWorksetSchemaRefusal(key)
 		return true, nil
 	case http.StatusForbidden, http.StatusUnauthorized:
-		// The role may write but not read mappings. Cache the answer so every
-		// command does not pay a refused GET; v1 works, v2 fails closed. This is
-		// an authorization answer, not a read-only cluster block.
-		noteWorksetSchemaRefusal(key, false)
-		gate.done, gate.unreadable = true, true
+		// The role cannot READ the mapping. Record the read refusal so the error
+		// names the right grant, but do not cache it: a grant may land
+		// mid-process and the next call should re-check instead of failing
+		// forever. This is an authorization answer, not a read-only block.
+		noteWorksetSchemaRefusal(key, worksetSchemaRefusalRead)
 		return false, nil
 	default:
 		return false, nil
@@ -267,8 +271,9 @@ func (c *Client) reconcileWorksetSchema(ctx context.Context) (bool, error) {
 		}
 		var v int
 		if uerr := json.Unmarshal(raw, &v); uerr != nil {
-			gate.done, gate.unreadable = true, true
-			noteWorksetSchemaRefusal(key, false)
+			// The marker exists but is not an integer (hand-edited, or a future
+			// scheme): that is unknown, not older. Leave the gate open so a later
+			// check may succeed, and let RequireWorksetV2 report it as unparsable.
 			return false, nil
 		}
 		if v > found {
@@ -291,13 +296,15 @@ func (c *Client) reconcileWorksetSchema(ctx context.Context) (bool, error) {
 			return false, nil // transient: retry next call, do not cache a refusal
 		}
 		if pstatus < 200 || pstatus > 299 {
-			// A refused or failed marker write is remembered: v1 keeps working,
-			// v2 commands fail closed instead of writing fields the index
-			// marker does not acknowledge. Remember WHY it was refused: a
-			// deliberate read-only cluster block is not a missing grant, and
-			// sending the operator after a grant that cannot help wastes time.
-			noteWorksetSchemaRefusal(key, readOnlyBlockBody(pbody))
-			gate.done, gate.unreadable = true, true
+			// A refused marker write is remembered so the error names the right fix,
+			// but NOT cached: a grant (or an unblock) may land mid-process and the
+			// next call should re-check. A read-only block is not a missing grant,
+			// and sending the operator after a grant that cannot help wastes time.
+			kind := worksetSchemaRefusalWrite
+			if readOnlyBlockBody(pbody) {
+				kind = worksetSchemaRefusalBlock
+			}
+			noteWorksetSchemaRefusal(key, kind)
 			return false, nil
 		}
 	}
@@ -306,21 +313,38 @@ func (c *Client) reconcileWorksetSchema(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// worksetSchemaRefusals records why a fail-closed v2 schema check refused, keyed
+// worksetSchemaRefusals records WHY a fail-closed v2 schema check refused, keyed
 // like the install gate. installGate carries only done/unreadable, and the
-// journal infra (which shares it) never needs the read-only/permission split.
-var (
-	worksetSchemaRefusalsMu sync.Mutex
-	worksetSchemaRefusals   = map[string]bool{} // true = read-only cluster block
+// journal infra (which shares it) never needs the read/write/block split. A
+// refusal is recorded but NOT cached: a grant or an unblock may land
+// mid-process, so the next call re-checks instead of failing forever.
+type worksetSchemaRefusal int
+
+const (
+	worksetSchemaRefusalNone worksetSchemaRefusal = iota
+	// worksetSchemaRefusalRead: the mapping GET itself was refused (or the
+	// marker was unreadable) — the role needs a mapping READ grant.
+	worksetSchemaRefusalRead
+	// worksetSchemaRefusalWrite: the mapping PUT was refused — the role needs a
+	// mapping WRITE grant.
+	worksetSchemaRefusalWrite
+	// worksetSchemaRefusalBlock: the mapping PUT hit a deliberate read-only
+	// cluster block — no grant can help.
+	worksetSchemaRefusalBlock
 )
 
-func noteWorksetSchemaRefusal(key string, readOnly bool) {
+var (
+	worksetSchemaRefusalsMu sync.Mutex
+	worksetSchemaRefusals   = map[string]worksetSchemaRefusal{}
+)
+
+func noteWorksetSchemaRefusal(key string, kind worksetSchemaRefusal) {
 	worksetSchemaRefusalsMu.Lock()
-	worksetSchemaRefusals[key] = readOnly
+	worksetSchemaRefusals[key] = kind
 	worksetSchemaRefusalsMu.Unlock()
 }
 
-func worksetSchemaRefusalReadOnly(key string) bool {
+func worksetSchemaRefusalKind(key string) worksetSchemaRefusal {
 	worksetSchemaRefusalsMu.Lock()
 	defer worksetSchemaRefusalsMu.Unlock()
 	return worksetSchemaRefusals[key]

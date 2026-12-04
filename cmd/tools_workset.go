@@ -102,15 +102,23 @@ type worksetEntryView struct {
 	Note       string `json:"note,omitempty" jsonschema:"per-entry note"`
 }
 
-// worksetChildView is one nested workset in an expanded show answer.
+// worksetChildView is one nested workset in an expanded show answer. The flat
+// list carries level and parent_id so an agent can reconstruct the tree; the
+// extra fields are additive (a reader that does not know them ignores them).
 type worksetChildView struct {
-	Name    string         `json:"name" jsonschema:"child workset slug"`
-	Project string         `json:"project" jsonschema:"child project label"`
-	ID      string         `json:"id" jsonschema:"child workset id"`
-	Entries int            `json:"entries" jsonschema:"number of entries in the child"`
-	Phases  map[string]int `json:"phases,omitempty" jsonschema:"entry count per phase in the child"`
-	Facts   []string       `json:"facts,omitempty" jsonschema:"child fact references (only with with_facts)"`
-	Missing bool           `json:"missing,omitempty" jsonschema:"the referenced workset was deleted"`
+	Name     string         `json:"name" jsonschema:"child workset slug"`
+	Project  string         `json:"project" jsonschema:"child project label"`
+	ID       string         `json:"id" jsonschema:"child workset id"`
+	Level    int            `json:"level" jsonschema:"distance from the root (direct children are level 1)"`
+	ParentID string         `json:"parent_id" jsonschema:"id of the parent workset that references this child"`
+	Entries  int            `json:"entries" jsonschema:"number of entries in the child"`
+	Phases   map[string]int `json:"phases,omitempty" jsonschema:"entry count per phase in the child"`
+	Facts    []string       `json:"facts,omitempty" jsonschema:"child fact references (only with with_facts)"`
+	Missing  bool           `json:"missing,omitempty" jsonschema:"the referenced workset was deleted"`
+	// AlreadyShown marks a reference whose target was already visited at this or
+	// an earlier level (a shared child or a cycle edge): the target's details are
+	// not repeated, so this marker is the only record of the edge.
+	AlreadyShown bool `json:"already_shown,omitempty" jsonschema:"the target was already shown (shared child or cycle); its details are not repeated"`
 }
 
 type worksetView struct {
@@ -185,6 +193,20 @@ func (s *mcpServer) worksetToolClient(ctx context.Context) (*client.Client, *con
 	return c, cfg, nil
 }
 
+// worksetToolReadClient is worksetToolClient without worksets index setup: a
+// read-only tool must not create the worksets index or raise its schema marker.
+// (The fact index is still ensured by the shared client constructor; that is
+// the facts schema, not the worksets one.) The worksets store may be read by
+// older binaries, so an innocent `show` must not flip it to schema 2 for
+// everyone.
+func (s *mcpServer) worksetToolReadClient(ctx context.Context) (*client.Client, error) {
+	c, _, err := s.newClientWithConfig(ctx)
+	if err != nil {
+		return nil, storeError("velruna workset", err)
+	}
+	return c, nil
+}
+
 // worksetToolError classifies a workset failure into an actionable line: the
 // client's message is kept, the hint names the tool call that resolves it.
 func worksetToolError(op string, err error) error {
@@ -239,7 +261,7 @@ func (s *mcpServer) worksetCreate(ctx context.Context, req *mcp.CallToolRequest,
 func (s *mcpServer) worksetList(ctx context.Context, req *mcp.CallToolRequest, in worksetListInput) (*mcp.CallToolResult, worksetOutput, error) {
 	const op = "velruna_workset_list"
 	project := strings.TrimSpace(in.Project)
-	c, _, err := s.worksetToolClient(ctx)
+	c, err := s.worksetToolReadClient(ctx)
 	if err != nil {
 		return nil, worksetOutput{}, err
 	}
@@ -294,7 +316,7 @@ func (s *mcpServer) worksetShow(ctx context.Context, req *mcp.CallToolRequest, i
 	if err != nil {
 		return nil, worksetOutput{}, fmt.Errorf("%s: %v", op, err)
 	}
-	c, _, err := s.worksetToolClient(ctx)
+	c, err := s.worksetToolReadClient(ctx)
 	if err != nil {
 		return nil, worksetOutput{}, err
 	}
@@ -302,7 +324,7 @@ func (s *mcpServer) worksetShow(ctx context.Context, req *mcp.CallToolRequest, i
 	if err != nil {
 		return nil, worksetOutput{}, worksetToolError(op, err)
 	}
-	states, err := worksetStates(ctx, c, worksetStateScope(ws.Entries, phases, in.LiveOnly, in.After, in.Before, limit))
+	states, stateOmitted, err := worksetStates(ctx, c, worksetStateScope(ws.Entries, phases, in.LiveOnly, in.After, in.Before, limit))
 	if err != nil {
 		return nil, worksetOutput{}, worksetToolError(op, err)
 	}
@@ -327,13 +349,19 @@ func (s *mcpServer) worksetShow(ctx context.Context, req *mcp.CallToolRequest, i
 		Cursors:          worksetCursorItems(ws.Cursors),
 		Journal:          worksetJournalViews(journal),
 		InProgress:       worksetPresenceItems(allRows, labels.Host),
-		SelfVerified:     worksetSelfVerifiedIDs(allRows, journal),
 		Hint:             worksetWindowHint,
 		TruncatedEntries: omitted,
 	}
-	if omitted > 0 {
+	if journalN > 0 {
+		out.SelfVerified = worksetSelfVerifiedIDs(allRows, journal)
+	}
+	switch {
+	case stateOmitted > 0:
+		out.Hint = fmt.Sprintf("state read capped at %d references: %d entries render as unknown and are dropped by live_only; narrow with phase or drop live_only to see them; %s",
+			worksetStateReadCap, stateOmitted, worksetWindowHint)
+	case omitted > 0:
 		out.Hint = fmt.Sprintf("%d entries are past the limit; raise limit to see them; %s", omitted, worksetWindowHint)
-	} else if len(rows) == 0 {
+	case len(rows) == 0:
 		out.Hint = "no entries match the filters (or the workset is empty); " + worksetWindowHint
 	}
 	if in.Expand {
@@ -518,7 +546,16 @@ func (s *mcpServer) worksetCursor(ctx context.Context, req *mcp.CallToolRequest,
 	if err != nil {
 		return nil, worksetOutput{}, fmt.Errorf("%s: %v", op, err)
 	}
-	c, cfg, err := s.worksetToolClient(ctx)
+	c, cfg, err := func() (*client.Client, *config.Config, error) {
+		if change.Mutate {
+			return s.worksetToolClient(ctx)
+		}
+		c, cfg, cerr := s.newClientWithConfig(ctx)
+		if cerr != nil {
+			return nil, nil, storeError("velruna workset", cerr)
+		}
+		return c, cfg, nil
+	}()
 	if err != nil {
 		return nil, worksetOutput{}, err
 	}
@@ -595,7 +632,7 @@ func (s *mcpServer) worksetNext(ctx context.Context, req *mcp.CallToolRequest, i
 	if err != nil {
 		return nil, worksetOutput{}, worksetToolError(op, err)
 	}
-	states, serr := worksetStates(ctx, c, []model.Entry{*entry})
+	states, _, serr := worksetStates(ctx, c, []model.Entry{*entry})
 	if serr != nil {
 		return nil, worksetOutput{}, worksetToolError(op, serr)
 	}
@@ -611,8 +648,19 @@ func (s *mcpServer) worksetNext(ctx context.Context, req *mcp.CallToolRequest, i
 
 // worksetChildren walks nested workset references for an expanded show. A
 // missing child is reported as a finding-like view instead of failing the whole
-// read; the shared visited set turns a cycle into one skipped edge.
+// read; a shared/cycle edge is kept as a marker instead of being dropped, so an
+// agent can reconstruct the tree from the flat list.
 func (s *mcpServer) worksetChildren(ctx context.Context, c *client.Client, root *model.Workset, depth int, withFacts bool) ([]worksetChildView, error) {
+	return expandWorksetChildren(root, depth, withFacts, func(id string) (*model.Workset, error) {
+		return c.GetWorksetByID(ctx, id)
+	})
+}
+
+// expandWorksetChildren is the store-free walker behind worksetChildren: it
+// takes the child loader so the tree shape is testable without a store. Every
+// child view carries its level and parent_id; an already-visited target is
+// emitted as an already_shown marker rather than dropped.
+func expandWorksetChildren(root *model.Workset, depth int, withFacts bool, load func(string) (*model.Workset, error)) ([]worksetChildView, error) {
 	visited := map[string]bool{root.ID: true}
 	current := []*model.Workset{root}
 	var out []worksetChildView
@@ -623,24 +671,29 @@ func (s *mcpServer) worksetChildren(ctx context.Context, c *client.Client, root 
 				if e.EffectiveKind() != model.KindWorkset || e.WorksetID == "" {
 					continue
 				}
-				child, err := c.GetWorksetByID(ctx, e.WorksetID)
+				child, err := load(e.WorksetID)
 				if errors.Is(err, client.ErrWorksetNotFound) {
-					out = append(out, worksetChildView{Name: e.WorksetID, ID: e.WorksetID, Missing: true})
+					out = append(out, worksetChildView{Name: e.WorksetID, ID: e.WorksetID, Level: level, ParentID: ws.ID, Missing: true})
 					continue
 				}
 				if err != nil {
 					return nil, err
 				}
 				if visited[child.ID] {
+					// A shared child or a cycle edge: record the edge without
+					// repeating the target's details (and do not recurse into it).
+					out = append(out, worksetChildView{Name: child.Name, ID: child.ID, Level: level, ParentID: ws.ID, AlreadyShown: true})
 					continue
 				}
 				visited[child.ID] = true
 				v := worksetChildView{
-					Name:    child.Name,
-					Project: child.Project,
-					ID:      child.ID,
-					Entries: len(child.Entries),
-					Phases:  worksetPhaseCountMap(child.Entries),
+					Name:     child.Name,
+					Project:  child.Project,
+					ID:       child.ID,
+					Level:    level,
+					ParentID: ws.ID,
+					Entries:  len(child.Entries),
+					Phases:   worksetPhaseCountMap(child.Entries),
 				}
 				if withFacts {
 					for _, fe := range child.Entries {
@@ -702,7 +755,7 @@ func (s *mcpServer) worksetOutputWithStates(ctx context.Context, c *client.Clien
 	if len(entries) > worksetMaxLimit {
 		entries = entries[:worksetMaxLimit]
 	}
-	states, err := worksetStates(ctx, c, entries)
+	states, _, err := worksetStates(ctx, c, entries)
 	if err != nil {
 		return worksetOutput{}, err
 	}
@@ -851,10 +904,10 @@ func registerWorksetTools(srv *mcp.Server, s *mcpServer) {
 			"exclusive), then limit (default 50, cap 200). live_only keeps only verified " +
 			"facts. The answer also carries the in_progress presence (author@host@index), " +
 			"every reader's cursor positions (author@host@index, newest first), " +
-			"self_verified done entries (only when the loaded journal contains a same-author " +
-			"testing/in_progress row before the done), and the newest journal entries when " +
-			"journal>0. Presence, cursors and self_verified describe the whole workset, not " +
-			"the filtered window. A limit cut is reported as truncated_entries plus a hint.",
+			"self_verified done entries (only with journal>0, when the loaded rows prove " +
+			"the same author tested and closed them), and the newest journal entries when " +
+			"journal>0. Presence and cursors describe the whole workset, not the filtered " +
+			"window. A limit cut is reported as truncated_entries plus a hint.",
 	}, s.worksetShow)
 
 	mcp.AddTool(srv, &mcp.Tool{

@@ -1,10 +1,12 @@
 package cmd
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -330,34 +332,43 @@ func TestWorksetTableMarksStale(t *testing.T) {
 
 func TestWorksetPhaseAge(t *testing.T) {
 	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	at := func(h time.Time) model.Entry { return model.Entry{PhaseAt: h} }
 	cases := []struct {
-		name string
-		at   time.Time
-		want string
+		name  string
+		entry model.Entry
+		want  string
 	}{
-		{name: "zero", at: time.Time{}, want: "unknown"},
-		{name: "seconds", at: now.Add(-30 * time.Second), want: "<1m"},
-		{name: "minutes", at: now.Add(-5 * time.Minute), want: "5m"},
-		{name: "hours", at: now.Add(-2 * time.Hour), want: "2h"},
-		{name: "days", at: now.Add(-72 * time.Hour), want: "3d"},
+		{"zero", model.Entry{}, "unknown"},
+		{"seconds", at(now.Add(-30 * time.Second)), "<1m"},
+		{"minutes", at(now.Add(-5 * time.Minute)), "5m"},
+		{"hours", at(now.Add(-2 * time.Hour)), "2h"},
+		{"days", at(now.Add(-72 * time.Hour)), "3d"},
 	}
 	for _, tc := range cases {
-		if got := worksetPhaseAge(tc.at, tc.at, now, 365*24*time.Hour); got != tc.want {
+		if got := worksetPhaseAge(tc.entry, now, 365*24*time.Hour); got != tc.want {
 			t.Errorf("%s: worksetPhaseAge = %q, want %q", tc.name, got, tc.want)
 		}
 	}
 	stale := now.Add(-2 * time.Hour)
-	if got := worksetPhaseAge(stale, stale, now, time.Hour); got != "2h (stale)" {
+	if got := worksetPhaseAge(at(stale), now, time.Hour); got != "2h (stale)" {
 		t.Errorf("stale age = %q, want %q", got, "2h (stale)")
 	}
 	// A future timestamp (clock skew) is never stale and never negative.
 	future := now.Add(time.Hour)
-	if got := worksetPhaseAge(future, future, now, time.Hour); got != "<1m" {
+	if got := worksetPhaseAge(at(future), now, time.Hour); got != "<1m" {
 		t.Errorf("future age = %q, want <1m", got)
 	}
 	// A live lease keeps an old phase from reading as stale.
-	if got := worksetPhaseAge(stale, now.Add(30*time.Minute), now, time.Hour); got != "2h" {
+	liveLease := now.Add(30 * time.Minute)
+	if got := worksetPhaseAge(model.Entry{PhaseAt: stale, LeaseUntil: &liveLease}, now, time.Hour); got != "2h" {
 		t.Errorf("leased age = %q, want 2h (no stale marker)", got)
+	}
+	// A lease is stale once now > lease_until (one window, not two): a claim
+	// entered 2h ago whose 1h lease expired 30m ago is already stale, even
+	// though the phase clock alone would not be past the window a second time.
+	deadline := now.Add(-30 * time.Minute)
+	if got := worksetPhaseAge(model.Entry{PhaseAt: stale, LeaseUntil: &deadline}, now, time.Hour); got != "2h (stale)" {
+		t.Errorf("expired lease age = %q, want 2h (stale)", got)
 	}
 }
 
@@ -719,5 +730,100 @@ func TestWorksetRefLabel(t *testing.T) {
 	}
 	if got := worksetRefLabel(model.Entry{Kind: model.KindWorkset, WorksetID: "ws-1"}); got != "workset:ws-1" {
 		t.Errorf("workset label = %q, want workset:ws-1", got)
+	}
+}
+
+// TestWorksetStateRefsOmitted pins the state-read cap: entries beyond
+// worksetStateReadCap are not resolved, and the helper reports how many rows
+// (by position) that leaves as unknown — the count the show path reports.
+func TestWorksetStateRefsOmitted(t *testing.T) {
+	entries := make([]model.Entry, worksetStateReadCap+10)
+	for i := range entries {
+		entries[i] = model.Entry{FactID: fmt.Sprintf("f%03d", i)}
+	}
+	factIDs, worksetIDs, omitted := worksetStateRefs(entries)
+	if omitted != 10 {
+		t.Fatalf("omitted = %d, want 10", omitted)
+	}
+	if len(factIDs) != worksetStateReadCap {
+		t.Fatalf("factIDs = %d, want %d", len(factIDs), worksetStateReadCap)
+	}
+	if len(worksetIDs) != 0 {
+		t.Fatalf("worksetIDs = %d, want 0", len(worksetIDs))
+	}
+}
+
+// TestPrintWorksetSelfVerifiedGated pins that the self_verified line is emitted
+// only when the journal was loaded: without --journal there is nothing to
+// compare, so the line must not appear (and must not claim to).
+func TestPrintWorksetSelfVerifiedGated(t *testing.T) {
+	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	ws := &model.Workset{
+		Name: "p2", Project: "p", Version: 1,
+		Entries: []model.Entry{{FactID: "f1", Phase: model.PhaseDone, PhaseBy: "alice", PhaseAt: now}},
+	}
+	allRows := worksetWindow(ws.Entries, nil, nil, false, 0, 0, 0)
+	journal := []model.WorksetJournalEntry{
+		{FactID: "f1", To: model.PhaseTesting, By: "alice", At: now.Add(-time.Hour)},
+	}
+	var b strings.Builder
+	if err := printWorkset(&b, ws, allRows, allRows, 0, "box", journal, false, now, time.Hour); err != nil {
+		t.Fatalf("printWorkset (no journal): %v", err)
+	}
+	if strings.Contains(b.String(), "self_verified") {
+		t.Errorf("self_verified must be gated on the journal:\n%s", b.String())
+	}
+	b.Reset()
+	if err := printWorkset(&b, ws, allRows, allRows, 0, "box", journal, true, now, time.Hour); err != nil {
+		t.Fatalf("printWorkset (journal): %v", err)
+	}
+	if !strings.Contains(b.String(), "self_verified: f1") {
+		t.Errorf("self_verified must render with the journal:\n%s", b.String())
+	}
+}
+
+// TestWorksetReadCommandsDoNotTouchSchema pins the read-only workset commands:
+// check/list/show/cursor-read must not create the worksets index or upgrade its
+// schema marker, or a read on a shared store would flip it to v2 and lock out
+// older binaries.
+func TestWorksetReadCommandsDoNotTouchSchema(t *testing.T) {
+	const wsIndex = "velruna-worksets"
+	var mu sync.Mutex
+	var requests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		switch {
+		case r.URL.Path == "/_security/authinfo":
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"status":404}`)
+		case r.Method == http.MethodHead:
+			w.WriteHeader(http.StatusOK)
+		case strings.HasSuffix(r.URL.Path, "/_mapping"):
+			_, _ = io.WriteString(w, `{}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/"+wsIndex+"/_search":
+			_, _ = io.WriteString(w, `{"hits":{"total":{"value":0,"relation":"eq"},"hits":[]}}`)
+		default:
+			_, _ = io.WriteString(w, `{}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	out, code := runCLISubprocess(t, srv.URL, "workset", "list")
+	if code != 0 {
+		t.Fatalf("workset list exited %d; output: %s", code, out)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, r := range requests {
+		if strings.Contains(r, "/"+wsIndex+"/_mapping") {
+			t.Errorf("read command touched the worksets schema mapping: %s", r)
+		}
+		if strings.HasPrefix(r, "HEAD /"+wsIndex) {
+			t.Errorf("read command checked or created the worksets index: %s", r)
+		}
 	}
 }

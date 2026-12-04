@@ -1726,3 +1726,222 @@ func TestWorksetCheckFindsIntegrityProblems(t *testing.T) {
 		t.Errorf("walked %d worksets/%d entries, want 2/7", rep.Worksets, rep.Entries)
 	}
 }
+
+// TestWorksetSetPhasesJournalsNoteAndPriority pins finding 10: a note and a
+// priority changed on an unchanged phase are two distinct facts, so the call
+// journals both rows (op=note and op=priority) instead of letting the note row
+// hide the priority change.
+func TestWorksetSetPhasesJournalsNoteAndPriority(t *testing.T) {
+	doc := model.Workset{ID: "ws-1", Name: "p2", Project: "p", Version: 1,
+		Entries: []model.Entry{{FactID: "f1", Phase: model.PhaseTodo}}}
+	c, fake := newFakeClientCfg(t, worksetTestConfig,
+		worksetStandardResponder(doc, nil, http.StatusOK, `{"result":"updated"}`))
+	prio := 7
+	if _, err := c.SetPhases(context.Background(), "p2", WorksetPhaseChange{
+		FactIDs: []string{"f1"}, To: model.PhaseTodo, Note: "still queued", Priority: &prio, By: "tester",
+	}); err != nil {
+		t.Fatalf("SetPhases note+priority: %v", err)
+	}
+	journals := worksetJournalRequests(fake)
+	if len(journals) != 2 {
+		t.Fatalf("journal rows = %d, want 2 (note + priority)", len(journals))
+	}
+	var note, priority string
+	for _, j := range journals {
+		if strings.Contains(j.Body, `"op":"note"`) {
+			note = j.Body
+		}
+		if strings.Contains(j.Body, `"op":"priority"`) {
+			priority = j.Body
+		}
+	}
+	if note == "" || priority == "" {
+		t.Fatalf("expected both note and priority rows, got %v", journals)
+	}
+	if strings.Contains(note, `"from"`) || strings.Contains(note, `"to"`) {
+		t.Errorf("note row carries a transition: %s", note)
+	}
+}
+
+// TestWorksetRenamePrunesCursors pins finding 9: rename is an effective document
+// change, so it must prune stale cursors like every other mutation.
+func TestWorksetRenamePrunesCursors(t *testing.T) {
+	now := time.Now().UTC()
+	doc := model.Workset{
+		ID: "ws-1", Name: "old", Project: "p", Version: 1,
+		Cursors: map[string]model.Cursor{
+			"old@box": {At: 1, UpdatedAt: now.Add(-10 * 24 * time.Hour)},
+			"new@box": {At: 2, UpdatedAt: now.Add(-time.Hour)},
+		},
+	}
+	c, _ := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+		if code, body, ok := worksetPrelude(r); ok {
+			return code, body
+		}
+		switch {
+		case r.Method == http.MethodPost && r.Path == "/"+worksetTestIndex+"/_search":
+			if strings.Contains(r.Body, `"name":"old"`) {
+				return worksetSearchResponse(model.Workset{ID: "ws-1"})
+			}
+			return worksetSearchResponse()
+		case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_doc/ws-1":
+			return worksetDocResponse(doc, 5, 2)
+		case r.Method == http.MethodPut && r.Path == "/"+worksetTestIndex+"/_doc/ws-1":
+			return http.StatusOK, `{"result":"updated"}`
+		}
+		return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+	})
+
+	res, err := c.RenameWorkset(context.Background(), "old", "new", "tester")
+	if err != nil {
+		t.Fatalf("RenameWorkset: %v", err)
+	}
+	if _, gone := res.Cursors["old@box"]; gone {
+		t.Error("the 10-day-old cursor was not pruned by a 7-day TTL on rename")
+	}
+	if _, kept := res.Cursors["new@box"]; !kept {
+		t.Error("the recent cursor was pruned")
+	}
+}
+
+// TestWorksetCheckInvalidKind pins finding 11: a corrupted reference kind (with
+// a workset_id) must report invalid_kind, not read as an empty-reference fact.
+func TestWorksetCheckInvalidKind(t *testing.T) {
+	root := model.Workset{ID: "ws-a", Name: "a", Project: "p", Version: 1, Entries: []model.Entry{
+		{Kind: "junk", WorksetID: "ws-b", Phase: model.PhaseTodo},
+	}}
+	c, _ := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+		if code, body, ok := worksetPrelude(r); ok {
+			return code, body
+		}
+		switch {
+		case r.Method == http.MethodPost && r.Path == "/"+worksetTestIndex+"/_search":
+			return worksetSearchResponse(model.Workset{ID: "ws-a"})
+		case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_doc/ws-a":
+			return worksetDocResponse(root, 1, 1)
+		}
+		return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+	})
+
+	rep, err := c.CheckWorkset(context.Background(), "a")
+	if err != nil {
+		t.Fatalf("CheckWorkset: %v", err)
+	}
+	found := false
+	for _, f := range rep.Findings {
+		if f.Kind == "invalid_kind" {
+			found = true
+			if !strings.Contains(f.Detail, "junk") {
+				t.Errorf("invalid_kind detail does not name the kind: %s", f.Detail)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("no invalid_kind finding: %+v", rep.Findings)
+	}
+}
+
+// TestWorksetSchemaReadRefusalAndRecheck pins finding 7: a 403 on the mapping
+// GET is reported as a read grant (not a write grant), and it is not cached —
+// a later successful check clears the refusal.
+func TestWorksetSchemaReadRefusalAndRecheck(t *testing.T) {
+	gets := 0
+	c, _ := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+		switch {
+		case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_mapping":
+			gets++
+			if gets == 1 {
+				return http.StatusForbidden, `{"status":403}`
+			}
+			return http.StatusOK, `{"velruna-worksets":{"mappings":{"_meta":{"velruna_worksets_schema":2}}}}`
+		}
+		return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+	})
+
+	err := c.RequireWorksetV2(context.Background())
+	if !errors.Is(err, ErrWorksetV2) {
+		t.Fatalf("RequireWorksetV2 = %v, want ErrWorksetV2", err)
+	}
+	if !strings.Contains(err.Error(), "grant mapping read") {
+		t.Errorf("read refusal must name the read grant, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "grant mapping write") {
+		t.Errorf("read refusal must not name a write grant, got: %v", err)
+	}
+	// The refusal is not cached: the next call re-checks and now succeeds.
+	if err := c.RequireWorksetV2(context.Background()); err != nil {
+		t.Fatalf("RequireWorksetV2 after the grant: %v", err)
+	}
+}
+
+// TestWorksetAddConcurrentCycleRollback pins finding 1: the pre-write cycle
+// check is check-then-act, so a concurrent add of the reverse edge can slip in
+// and close a cycle. The post-write re-check must detect it and roll the
+// just-added reference back.
+func TestWorksetAddConcurrentCycleRollback(t *testing.T) {
+	var mu sync.Mutex
+	aDoc := model.Workset{ID: "ws-a", Name: "a", Project: "p", Version: 1}
+	bGets := 0
+
+	c, fake := newFakeClientCfg(t, worksetTestConfig, func(r recordedRequest) (int, string) {
+		if code, body, ok := worksetPrelude(r); ok {
+			return code, body
+		}
+		switch {
+		case r.Method == http.MethodPost && r.Path == "/"+worksetTestIndex+"/_search":
+			if strings.Contains(r.Body, `"name":"a"`) {
+				return worksetSearchResponse(model.Workset{ID: "ws-a"})
+			}
+			if strings.Contains(r.Body, `"name":"b"`) {
+				return worksetSearchResponse(model.Workset{ID: "ws-b"})
+			}
+			return worksetSearchResponse()
+		case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_doc/ws-a":
+			mu.Lock()
+			d := aDoc
+			mu.Unlock()
+			return worksetDocResponse(d, 5, 2)
+		case r.Method == http.MethodGet && r.Path == "/"+worksetTestIndex+"/_doc/ws-b":
+			mu.Lock()
+			bGets++
+			n := bGets
+			mu.Unlock()
+			if n >= 3 {
+				// The reverse edge "commits" between the pre-write check (get #2)
+				// and the post-write re-check (get #3): b now reaches a.
+				return worksetDocResponse(model.Workset{ID: "ws-b", Name: "b", Project: "p", Version: 1,
+					Entries: []model.Entry{{Kind: model.KindWorkset, WorksetID: "ws-a", Phase: model.PhaseTodo}}}, 5, 2)
+			}
+			return worksetDocResponse(model.Workset{ID: "ws-b", Name: "b", Project: "p", Version: 1}, 5, 2)
+		case r.Method == http.MethodPut && r.Path == "/"+worksetTestIndex+"/_doc/ws-a":
+			var incoming model.Workset
+			if err := json.Unmarshal([]byte(r.Body), &incoming); err != nil {
+				return http.StatusBadRequest, `{"error":"bad body"}`
+			}
+			mu.Lock()
+			aDoc = incoming
+			mu.Unlock()
+			return http.StatusOK, `{"result":"updated"}`
+		}
+		return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+	})
+
+	_, err := c.AddEntries(context.Background(), "a", WorksetAdd{WorksetNames: []string{"b"}})
+	if err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Fatalf("err = %v, want a cycle refusal after the concurrent reverse edge", err)
+	}
+	if !strings.Contains(err.Error(), "rolled back") {
+		t.Errorf("error does not name the rollback: %v", err)
+	}
+	mu.Lock()
+	final := aDoc
+	mu.Unlock()
+	for _, e := range final.Entries {
+		if e.EffectiveKind() == model.KindWorkset && e.WorksetID == "ws-b" {
+			t.Errorf("the a -> b reference survived the rollback: %#v", final.Entries)
+		}
+	}
+	if journals := worksetJournalRequests(fake); len(journals) != 0 {
+		t.Errorf("a rolled-back add wrote %d journal rows (the add was undone)", len(journals))
+	}
+}

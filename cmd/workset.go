@@ -187,7 +187,7 @@ func worksetListCmd() *cobra.Command {
 		Run: func(cmd *cobra.Command, args []string) {
 			project := strings.TrimSpace(worksetFlags.listProject)
 			ctx := context.Background()
-			c, _, err := newWorksetClient(ctx)
+			c, _, err := newWorksetReadClient(ctx)
 			if err != nil {
 				fatalErr(err)
 			}
@@ -230,14 +230,14 @@ func worksetShowCmd() *cobra.Command {
 		Long: `Show the entries of a workset with their fact_state, phase, owner and the
 age of the current phase. Also prints the in_progress presence line
 (author@host@index), the per-reader cursor positions (author@host@index, newest
-first), a self_verified marker for done entries, and optionally the change
-journal.
+first), a self_verified marker for done entries (only with --journal N, whose
+loaded rows prove who tested and closed them), and the change journal itself.
 
 Filters apply in this order: --phase and --live-only first, then the
 positional window (--after/--before, both exclusive, 1-based positions in the
 filtered view), then --limit. --live-only keeps only entries whose fact is
-still verified. The presence, cursor and self_verified lines are computed from
-the whole workset, not from the filtered window.`,
+still verified. The presence and cursor lines are computed from the whole
+workset, not from the filtered window.`,
 		Args: cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
 			name, err := model.NormalizeName(args[0])
@@ -268,7 +268,7 @@ the whole workset, not from the filtered window.`,
 				fatalErr(err)
 			}
 			ctx := context.Background()
-			c, cfg, labels, err := newWorksetClientCfg(ctx)
+			c, cfg, labels, err := newWorksetReadClientCfg(ctx)
 			if err != nil {
 				fatalErr(err)
 			}
@@ -280,7 +280,7 @@ the whole workset, not from the filtered window.`,
 			// for rather than the head of the list (a deep --after would otherwise
 			// spend the whole cap on entries the reader never sees).
 			scope := worksetStateScope(ws.Entries, phases, worksetFlags.showLiveOnly, after, before, limit)
-			states, err := worksetStates(ctx, c, scope)
+			states, stateOmitted, err := worksetStates(ctx, c, scope)
 			if err != nil {
 				fatalErr(worksetError(err))
 			}
@@ -308,6 +308,13 @@ the whole workset, not from the filtered window.`,
 			if err := printWorkset(os.Stdout, ws, rows, allRows, omitted, labels.Host, journal, journalN > 0,
 				time.Now().UTC(), worksetTakeoverWindow(cfg)); err != nil {
 				fatalErr(err)
+			}
+			if stateOmitted > 0 {
+				if err := writeLine(os.Stdout, fmt.Sprintf(
+					"state read capped at %d references: %d entries render as unknown and are dropped by --live-only; narrow with --phase or drop --live-only to see them",
+					worksetStateReadCap, stateOmitted)); err != nil {
+					fatalErr(err)
+				}
 			}
 			if worksetFlags.showExpand {
 				load := func(id string) (*model.Workset, error) { return c.GetWorksetByID(ctx, id) }
@@ -638,10 +645,10 @@ func worksetCheckCmd() *cobra.Command {
 		Short: "Read-only integrity check of a workset and its nested references",
 		Long: `Walk the workset and its nested workset references without writing anything.
 Report cycles, dangling workset links, references to missing facts, duplicate
-references and entries that carry no reference id, with the chain that reaches
-each finding and the workset that owns the broken link. Exit 2 when anything is
-found, 1 when the check could not run (unknown workset or store failure), 0 on
-a clean workset.`,
+references, entries that carry no reference id, and entries with an unknown
+reference kind, with the chain that reaches each finding and the workset that
+owns the broken link. Exit 2 when anything is found, 1 when the check could not
+run (unknown workset or store failure), 0 on a clean workset.`,
 		Args: cobra.ExactArgs(1),
 		Run: func(cmd *cobra.Command, args []string) {
 			name, err := model.NormalizeName(args[0])
@@ -649,7 +656,7 @@ a clean workset.`,
 				fatalErr(err)
 			}
 			ctx := context.Background()
-			c, _, err := newWorksetClient(ctx)
+			c, _, err := newWorksetReadClient(ctx)
 			if err != nil {
 				fatalErr(err)
 			}
@@ -886,7 +893,14 @@ neither --at nor --clear the command only prints the current position.`,
 				fatalErr(err)
 			}
 			ctx := context.Background()
-			c, cfg, labels, err := newWorksetClientCfg(ctx)
+			var c *client.Client
+			var cfg *config.Config
+			var labels client.AuthorInfo
+			if change.Mutate {
+				c, cfg, labels, err = newWorksetClientCfg(ctx)
+			} else {
+				c, _, labels, err = newWorksetReadClientCfg(ctx)
+			}
 			if err != nil {
 				fatalErr(err)
 			}
@@ -977,6 +991,28 @@ func newWorksetClientCfg(ctx context.Context) (*client.Client, *config.Config, c
 	}
 	if err := c.EnsureWorksetIndexes(ctx); err != nil {
 		return nil, nil, client.AuthorInfo{}, worksetError(err)
+	}
+	return c, cfg, c.AuthorLabels(ctx), nil
+}
+
+// newWorksetReadClient builds the client for read-only workset commands
+// (check, list, show, cursor read) WITHOUT ensuring the worksets index or
+// schema. A read must never create the index or upgrade the v2 _meta marker:
+// a read-only `check` on a shared store must not flip it to schema 2 and lock
+// out older binaries. A missing index/schema answers honestly (empty/clean).
+func newWorksetReadClient(ctx context.Context) (*client.Client, client.AuthorInfo, error) {
+	c, err := newClient()
+	if err != nil {
+		return nil, client.AuthorInfo{}, err
+	}
+	return c, c.AuthorLabels(ctx), nil
+}
+
+// newWorksetReadClientCfg is newWorksetReadClient plus the effective config.
+func newWorksetReadClientCfg(ctx context.Context) (*client.Client, *config.Config, client.AuthorInfo, error) {
+	c, cfg, err := newClientWithConfig()
+	if err != nil {
+		return nil, nil, client.AuthorInfo{}, err
 	}
 	return c, cfg, c.AuthorLabels(ctx), nil
 }
@@ -1265,22 +1301,20 @@ func worksetStateScope(entries []model.Entry, phases []model.Phase, liveOnly boo
 	return out
 }
 
-// worksetStates loads fact_state for the entries with one store call per kind
-// (the state of a fact or workset is computed at read time, never stored in the
-// workset). A fact and a nested workset reference resolve against their own
-// index; the merged map is keyed by RefID. The batch is capped at
-// worksetStateReadCap distinct references: ids beyond the cap are left out of
-// the map, which the renderers show as unknown.
-func worksetStates(ctx context.Context, c *client.Client, entries []model.Entry) (map[string]string, error) {
+// worksetStateRefs partitions the entries into fact and workset reference ids
+// for one state read, capped at worksetStateReadCap distinct references, and
+// returns how many entries (by position) the cap left unresolvable. Those
+// entries render as unknown, which --live-only then drops: the omitted count is
+// what the caller reports so the cut is never silent.
+func worksetStateRefs(entries []model.Entry) (factIDs, worksetIDs []string, omitted int) {
 	if len(entries) == 0 {
-		return nil, nil
+		return nil, nil, 0
 	}
-	factIDs := make([]string, 0, len(entries))
-	worksetIDs := make([]string, 0, len(entries))
 	seen := make(map[string]struct{}, len(entries))
 	count := 0
-	for _, e := range entries {
+	for i, e := range entries {
 		if count >= worksetStateReadCap {
+			omitted = len(entries) - i
 			break
 		}
 		key := string(e.EffectiveKind()) + ":" + e.RefID()
@@ -1298,10 +1332,25 @@ func worksetStates(ctx context.Context, c *client.Client, entries []model.Entry)
 		}
 		factIDs = append(factIDs, e.FactID)
 	}
-	out := make(map[string]string, count)
+	return factIDs, worksetIDs, omitted
+}
+
+// worksetStates loads fact_state for the entries with one store call per kind
+// (the state of a fact or workset is computed at read time, never stored in the
+// workset). A fact and a nested workset reference resolve against their own
+// index; the merged map is keyed by RefID. The batch is capped at
+// worksetStateReadCap distinct references: ids beyond the cap are left out of
+// the map, which the renderers show as unknown. The returned int is the number
+// of entries (by position) that the cap left unresolvable.
+func worksetStates(ctx context.Context, c *client.Client, entries []model.Entry) (map[string]string, int, error) {
+	factIDs, worksetIDs, omitted := worksetStateRefs(entries)
+	if len(factIDs) == 0 && len(worksetIDs) == 0 {
+		return nil, omitted, nil
+	}
+	out := make(map[string]string, len(factIDs)+len(worksetIDs))
 	raw, err := c.FactStates(ctx, factIDs)
 	if err != nil {
-		return nil, err
+		return nil, omitted, err
 	}
 	for id, st := range raw {
 		out[id] = string(st)
@@ -1309,13 +1358,13 @@ func worksetStates(ctx context.Context, c *client.Client, entries []model.Entry)
 	if len(worksetIDs) > 0 {
 		wraw, werr := c.WorksetStates(ctx, worksetIDs)
 		if werr != nil {
-			return nil, werr
+			return nil, omitted, werr
 		}
 		for id, st := range wraw {
 			out[id] = string(st)
 		}
 	}
-	return out, nil
+	return out, omitted, nil
 }
 
 // worksetRefLabel renders an entry reference for the table: a bare fact id or
@@ -1354,10 +1403,10 @@ func worksetSummary(ws *model.Workset) string {
 }
 
 // printWorkset renders the show view: header, table, presence, cursor
-// positions, self_verified and (when requested) the journal. rows is the
-// filtered window the table shows; allRows is the unfiltered list the presence
-// and self_verified lines are computed from, so a filter cannot hide another
-// agent's claim or a reader's position.
+// positions, and (when the journal was requested) self_verified plus the
+// journal. rows is the filtered window the table shows; allRows is the
+// unfiltered list the presence and self_verified lines are computed from, so a
+// filter cannot hide another agent's claim or a reader's position.
 func printWorkset(w io.Writer, ws *model.Workset, rows, allRows []worksetRow, omitted int, host string,
 	journal []model.WorksetJournalEntry, showJournal bool, now time.Time, takeoverAfter time.Duration) error {
 	var b strings.Builder
@@ -1383,9 +1432,13 @@ func printWorkset(w io.Writer, ws *model.Workset, rows, allRows []worksetRow, om
 		b.WriteString(line)
 		b.WriteString("\n")
 	}
-	if line := worksetSelfVerifiedLine(allRows, journal); line != "" {
-		b.WriteString(line)
-		b.WriteString("\n")
+	// self_verified needs the journal (a same-author testing/in_progress row
+	// before the done transition); without --journal there is nothing to compare.
+	if showJournal {
+		if line := worksetSelfVerifiedLine(allRows, journal); line != "" {
+			b.WriteString(line)
+			b.WriteString("\n")
+		}
 	}
 	if showJournal {
 		b.WriteString(worksetJournalBlock(journal))
@@ -1426,7 +1479,7 @@ func worksetTable(rows []worksetRow, now time.Time, takeoverAfter time.Duration)
 		b.WriteString("  ")
 		b.WriteString(padRight(displaySafe(by, false), 14))
 		b.WriteString("  ")
-		b.WriteString(padRight(worksetPhaseAge(r.Entry.PhaseAt, r.Entry.LockAt(), now, takeoverAfter), 14))
+		b.WriteString(padRight(worksetPhaseAge(r.Entry, now, takeoverAfter), 14))
 		b.WriteString("  ")
 		b.WriteString(displaySafe(r.Entry.Note, false))
 		b.WriteString("\n")
@@ -1602,22 +1655,23 @@ func worksetJournalBlock(entries []model.WorksetJournalEntry) string {
 }
 
 // worksetPhaseAge renders the age of phase_at in a compact unit and marks a
-// claim that has gone quiet past the takeover window. The stale decision uses
-// lockAt (max of phase_at and lease_until): a leased claim is not stale just
-// because its phase is old, even though the displayed age still counts from
-// phase_at.
-func worksetPhaseAge(phaseAt, lockAt, now time.Time, takeoverAfter time.Duration) string {
-	if phaseAt.IsZero() {
+// claim that has gone quiet past the takeover window. The stale decision treats
+// a live lease as an absolute deadline (Entry.StaleAfter), so a leased claim is
+// not stale just because its phase is old — and is stale after one window, not
+// two — while the displayed age still counts from phase_at.
+func worksetPhaseAge(e model.Entry, now time.Time, takeoverAfter time.Duration) string {
+	if e.PhaseAt.IsZero() {
 		return "unknown"
 	}
-	age := now.Sub(phaseAt)
+	age := now.Sub(e.PhaseAt)
 	if age < 0 {
 		// Clock skew: a future timestamp is never stale and must not render as
 		// a negative age.
 		age = 0
 	}
 	out := compactDuration(age)
-	if model.IsStale(lockAt, now, takeoverAfter) {
+	deadline, grace := e.StaleAfter(takeoverAfter)
+	if model.IsStale(deadline, now, grace) {
 		out += " (stale)"
 	}
 	return out
