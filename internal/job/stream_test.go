@@ -339,7 +339,7 @@ type blockingSink struct {
 	blocked bool
 }
 
-func (b *blockingSink) AppendJobLogChunk(_ context.Context, chunk *model.JobLogChunk) error {
+func (b *blockingSink) AppendJobLogChunk(ctx context.Context, chunk *model.JobLogChunk) error {
 	b.mu.Lock()
 	first := !b.blocked
 	b.blocked = true
@@ -351,14 +351,6 @@ func (b *blockingSink) AppendJobLogChunk(_ context.Context, chunk *model.JobLogC
 	b.chunks = append(b.chunks, *chunk)
 	b.mu.Unlock()
 	return nil
-}
-
-func (b *blockingSink) snapshot() []model.JobLogChunk {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	out := make([]model.JobLogChunk, len(b.chunks))
-	copy(out, b.chunks)
-	return out
 }
 
 // TestStreamWriteDoesNotBlockOnSlowStore pins the async-sink fix: a Write must
