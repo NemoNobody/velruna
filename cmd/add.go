@@ -60,6 +60,9 @@ func AddCmd() *cobra.Command {
 			if project == "" {
 				project = "global"
 			}
+			if err := model.ValidateProjectLabel(project, category); err != nil {
+				fatalErr(err)
+			}
 			// Guard before any store contact: a rejected write must not even
 			// create the index (the MCP server enforces the same order).
 			cfg, err := config.LoadConfig()

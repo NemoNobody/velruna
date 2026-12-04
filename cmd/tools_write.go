@@ -106,6 +106,9 @@ func (s *mcpServer) addOne(ctx context.Context, cfg *config.Config, c *client.Cl
 	if in.Project == "" {
 		in.Project = "global"
 	}
+	if verr := model.ValidateProjectLabel(in.Project, in.Category); verr != nil {
+		return addOutput{}, fmt.Errorf("velruna_add: %w", verr)
+	}
 	if in.Source == "" {
 		in.Source = "tool:mcp"
 	}

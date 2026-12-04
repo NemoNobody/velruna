@@ -2,9 +2,48 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/NemoNobody/velruna/internal/config"
 )
+
+// TestMCPAddReservedProjectLabel pins the shared addOne path (velruna_add and
+// velruna_add_batch): a reserved label is refused before any store contact,
+// while @rules + rule passes the label check and reaches the failed store.
+func TestMCPAddReservedProjectLabel(t *testing.T) {
+	s := &mcpServer{}
+	cfg := config.DefaultConfig()
+	storeErr := errors.New("store unavailable")
+
+	tests := []struct {
+		name     string
+		project  string
+		category string
+		reserved bool
+	}{
+		{"reserved prefix", "@foo", "rule", true},
+		{"rules with another category", "@rules", "config", true},
+		{"rules with rule", "@rules", "rule", false},
+		{"rules with mixed-case rule", "@rules", "RULE", false},
+		{"plain project", "global", "rule", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := s.addOne(context.Background(), cfg, nil, storeErr, addInput{
+				Key: "k", Value: "v", Category: tt.category, Project: tt.project,
+			})
+			got := err != nil && strings.Contains(err.Error(), "reserved")
+			if got != tt.reserved {
+				t.Errorf("addOne(%q, %q) err = %v, reserved = %v, want %v", tt.project, tt.category, err, got, tt.reserved)
+			}
+			if !tt.reserved && !errors.Is(err, storeErr) {
+				t.Errorf("addOne(%q, %q) must reach the store error, got %v", tt.project, tt.category, err)
+			}
+		})
+	}
+}
 
 // TestMCPSearchUnknownCategoryRefused (finding 130): an unknown category
 // filter used to answer a silent zero forever (the term filter is exact on

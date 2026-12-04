@@ -12,6 +12,21 @@ import (
 	"github.com/NemoNobody/velruna/internal/model"
 )
 
+// TestWorksetCreateRejectsReservedProject pins the reserved @ namespace for
+// worksets on the real CLI: a workset project is not a fact category, so even
+// @rules is refused.
+func TestWorksetCreateRejectsReservedProject(t *testing.T) {
+	for _, project := range []string{"@foo", "@rules"} {
+		out, code := runCLISubprocess(t, "http://127.0.0.1:9", "workset", "create", "x", "--project", project)
+		if code != 1 {
+			t.Fatalf("workset create --project %s exited %d, want 1; output: %s", project, code, out)
+		}
+		if !strings.Contains(out, "reserved") {
+			t.Errorf("workset create --project %s output does not name the reserved label: %s", project, out)
+		}
+	}
+}
+
 func wsTestEntry(id string, phase model.Phase) model.Entry {
 	return model.Entry{FactID: id, Phase: phase}
 }

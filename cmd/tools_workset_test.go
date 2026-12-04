@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -11,6 +12,19 @@ import (
 // The tool inputs are the MCP contract: an agent sends exactly these JSON keys.
 // These tests pin the wiring (json tag names, array vs scalar, the optional
 // cursor at) without a live server.
+// TestWorksetCreateReservedProject pins the MCP edge: a workset project is a
+// non-fact write, so every @ label (including @rules) is refused before the
+// store client is even created.
+func TestWorksetCreateReservedProject(t *testing.T) {
+	s := &mcpServer{}
+	for _, project := range []string{"@foo", "@rules"} {
+		_, _, err := s.worksetCreate(context.Background(), nil, worksetCreateInput{Name: "x", Project: project})
+		if err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Errorf("worksetCreate(project=%q) err = %v, want the reserved-label refusal", project, err)
+		}
+	}
+}
+
 func TestWorksetShowInputUnmarshal(t *testing.T) {
 	raw := `{"name":"p2","after":2,"before":9,"limit":10,"phase":["todo","in_progress"],"live_only":true,"journal":5}`
 	var in worksetShowInput

@@ -195,6 +195,32 @@ func ValidCategory(category string) bool {
 	return false
 }
 
+// Reserved project labels. The store is shared and writable by every agent
+// with credentials, so the prefix is claimed by velruna itself: "@rules" is
+// the one writable reserved namespace (category "rule"), and every other
+// "@" label — including workset project labels — is rejected. A caller that
+// has no category (workset create) therefore cannot use any reserved label.
+const (
+	ReservedProjectPrefix = "@"
+	ReservedRulesProject  = "@rules"
+)
+
+// ValidateProjectLabel rejects project labels outside the caller's write
+// authority. category is the canonical (lowercased) fact category; an empty
+// category means "not a fact write" and gets no exception.
+func ValidateProjectLabel(project, category string) error {
+	project = strings.TrimSpace(project)
+	if !strings.HasPrefix(project, ReservedProjectPrefix) {
+		return nil
+	}
+	if project == ReservedRulesProject && strings.EqualFold(category, "rule") {
+		return nil
+	}
+	return fmt.Errorf("project label %q is reserved: labels starting with %q belong to velruna "+
+		"(facts may use %q with category %q; workset projects cannot use them)",
+		project, ReservedProjectPrefix, ReservedRulesProject, "rule")
+}
+
 // TTLDays returns the staleness TTL in days for a category, 0 for "never".
 // Matching is case-insensitive so facts written before the write edge began
 // canonicalizing categories still age correctly.

@@ -7,7 +7,32 @@ import (
 	"github.com/NemoNobody/velruna/internal/client"
 )
 
-// TestAddVerbNamesResurrection pins the CLI wording: a write that flips an
+// TestAddRejectsReservedProjectLabel pins the reserved @ namespace on the real
+// CLI: the label is refused before config/store contact, while @rules + rule
+// passes the label check and fails later on the dead store instead.
+func TestAddRejectsReservedProjectLabel(t *testing.T) {
+	for _, args := range [][]string{
+		{"add", "k", "v", "rule", "--project", "@foo"},
+		{"add", "k", "v", "config", "--project", "@rules"},
+	} {
+		out, code := runCLISubprocess(t, "http://127.0.0.1:9", args...)
+		if code != 1 {
+			t.Fatalf("%v exited %d, want 1; output: %s", args, code, out)
+		}
+		if !strings.Contains(out, "reserved") {
+			t.Errorf("%v output does not name the reserved label: %s", args, out)
+		}
+	}
+
+	out, code := runCLISubprocess(t, "http://127.0.0.1:9", "add", "k", "v", "rule", "--project", "@rules")
+	if strings.Contains(out, "reserved") {
+		t.Errorf("@rules + rule must pass the label check, got: %s", out)
+	}
+	if code == 0 {
+		t.Errorf("a dead store must not exit 0; output: %s", out)
+	}
+}
+
 // obsolete fact back to verified must say so (Add reports Changed=true on
 // every resurrection path, so a bare "updated" would hide the status flip).
 func TestAddVerbNamesResurrection(t *testing.T) {
