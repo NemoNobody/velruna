@@ -20,11 +20,11 @@ notes).
   `velruna_job_cancel` MCP tools run a long exec or fetch detached from the
   calling session. Job state and a heartbeat live in the separate
   `velruna-jobs` index; the live log is streamed in chunks (segments capped by
-  `job_log_segment_bytes`) and consolidated into one document when the job
-  finishes; soft concurrency limits (`job_max_exec`, `job_max_fetch`,
-  `job_max_total`, `job_fetch_per_host`, counted from the store at start time)
-  keep a burst of builds and fetches from starving the machine; argv is
-  redacted before it is stored.
+  `job_log_segment_bytes`) and each closed segment is consolidated into one
+  document when the job finishes; soft concurrency limits (`job_max_exec`,
+  `job_max_fetch`, `job_max_total`, `job_fetch_per_host`, counted from the
+  store at start time) keep a burst of builds and fetches from starving the
+  machine; argv is redacted before it is stored.
 - `job start` exit status distinguishes outcomes: `0` when the start created a
   job and did not fail (the row's `state` says whether the worker already
   confirmed `running`), `2` for a busy answer (the identical command is
@@ -42,6 +42,26 @@ notes).
   `job_redact_tail_bytes` and `workset_cursor_ttl_days`; the defaults are
   listed in `velruna.conf.example`.
 
+### Fixed
+
+- Async jobs: `cancel --force` is host-scoped (it refuses a record written by
+  another host, and refuses when the platform cannot expose the pid start time
+  and command line, instead of guessing); GC never deletes an unconsolidated
+  chunk index, and the check runs before records are pruned; the log sink is a
+  writer queue, so a slow store fills the queue and its overflow is counted in
+  `dropped_chars` instead of blocking the command (a chunk the store rejects
+  after its retries is a `seq` gap, counted in `stream_errors`); a live log over
+  10 000 chunks says the tail may be missing; segments are read in order, and a
+  segment that was never consolidated is read from its live chunks.
+- Worksets v2: an add that loses the race to a concurrent reverse edge is
+  rolled back as a whole batch (no half-applied, unjournaled change; the
+  rollback is a CAS write, so a second concurrent writer can still win); read
+  commands (`list`, `show`, `check`, cursor read) no longer create the worksets
+  index or raise its schema marker; a lease is an absolute deadline
+  (`phase_at + workset_takeover_seconds`), not a clock that adds a second
+  window; the state-read cap is reported as an omitted count instead of being
+  silent.
+
 ### Changed
 
 - `rules/velruna.md` is one restructured pack: a Main block (CLI/config
@@ -56,9 +76,10 @@ notes).
   `show --expand [--depth N]`; per-entry `priority`, `lease_until`, `attempts`
   and the `failed` phase; per-agent cursors now expire after
   `workset_cursor_ttl_days` of inactivity.
-- **Worksets store schema marker bumped to 2: older binaries refuse to work
-  with the store.** Upgrade every client that shares the worksets index before
-  writing to it.
+- **Worksets store schema marker bumped to 2.** Once any 0.10 write raises the
+  marker, an older binary refuses every workset command against that store
+  (its read path also ensures the index, so it stops at the marker check).
+  Upgrade every client that shares the worksets index before writing to it.
 
 ## v0.9.6 — 2026-11-25
 

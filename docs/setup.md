@@ -444,7 +444,10 @@ in front:
 ### Async jobs and worksets
 
 The job subsystem and the v2 workset queue are tuned with config-file keys.
-They have no environment-variable overrides and every key is optional:
+Every key is optional. The job keys have no environment-variable overrides;
+the workset keys do (`VELRUNA_WORKSETS_INDEX`,
+`VELRUNA_WORKSETS_HISTORY_PERIOD`, `VELRUNA_WORKSET_TAKEOVER_SECONDS` —
+`workset_cursor_ttl_days` does not):
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -456,7 +459,7 @@ They have no environment-variable overrides and every key is optional:
 | `job_log_max_total_bytes` | 33554432 | Cap on all live chunks of one job; `0` = unlimited |
 | `job_heartbeat_seconds` | 5 | Worker pulse interval; six missed pulses render a job `lost` |
 | `job_start_grace_ms` | 500 | How long `job start` waits for the worker to confirm `running` |
-| `job_timeout_minutes` | 30 | Default job timeout; the CLI `--timeout` flag defaults to 30m, so pass `--timeout 0` to let this key decide |
+| `job_timeout_minutes` | 30 | Default job timeout; the CLI `--timeout` flag defaults to `0` = use this key (MCP `timeout_s: 0` does the same) |
 | `job_max_exec` | 2 | Soft limit on active `exec` jobs |
 | `job_max_fetch` | 4 | Soft limit on active `fetch` jobs |
 | `job_max_total` | 6 | Soft limit on all active jobs |

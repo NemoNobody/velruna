@@ -113,18 +113,23 @@ blocks, orders X..Y`) on a huge document — are read limits, not storage limits
 
 A workset is a named, ordered list of references to facts — a shared queue for
 agents working on one project. It stores no fact values: an entry is a
-`fact_id` plus a workflow phase (`todo | in_progress | blocked | testing | done |
-cancelled`), the author who entered that phase (`phase_by`) and its timestamp.
-The fact's trust state is computed on read (`fact_state` = `verified` /
-`obsolete` / `missing`), so a stale fact is visible without touching the queue.
+reference (a `fact_id`, or in v2 another workset) plus a workflow phase
+(`todo | in_progress | blocked | testing | done | cancelled | failed`), the
+author who entered that phase (`phase_by`) and its timestamp. The fact's trust
+state is computed on read (`fact_state` = `verified` / `obsolete` / `missing` /
+`unknown`), so a stale fact is visible without touching the queue.
 
-Two rules make the queue safe to share: `done` is reachable only through
-`testing` ("made" and "checked" stay distinct), and a claim in `in_progress` or
-`blocked` can be changed only by its owner — another author may release it to
-`todo`, take it over explicitly, or wait for the staleness window
-(`workset_takeover_seconds`). Every composition and phase change is journaled;
-cursor movement is not. Renaming keeps the old slug as an alias, so another
-agent's saved handle keeps working. See [worksets.md](worksets.md).
+The queue rules are what make it safe to share: `done` is reachable only through
+`testing` (“made” and “checked” stay distinct), `failed` reopens only through
+`todo`/`in_progress`, and a claim in `in_progress` or `blocked` can be changed
+only by its owner — another author may release it to `todo`, take it over
+explicitly, or wait for the staleness window (`workset_takeover_seconds`).
+`workset next` is the queue primitive: it claims the highest-priority, oldest
+entry atomically and writes a lease; readers track themselves with per-reader
+cursors. Worksets can nest (a reference to another workset, walked by
+`show --expand` and verified by `check`). Every composition and phase change is
+journaled; cursor movement is not. Renaming keeps the old slug as an alias, so
+another agent's saved handle keeps working. See [worksets.md](worksets.md).
 
 ## Command output capture (`exec`)
 
@@ -139,8 +144,10 @@ every argv element joined with NUL separators) and re-running an unchanged
 command answers `unchanged` without rewriting the stored blocks. Output passes
 the same secret guard as other writes, `--max-bytes` caps the stored text
 (head+tail, and truncation is always reported), and `--timeout` kills a runaway
-command. There is deliberately no MCP tool for it: the server must not spawn
-processes. See [exec.md](exec.md).
+command. There is deliberately no MCP tool for `exec`: a blocking capture
+belongs to the CLI. Asynchronous spawning is a separate tool set
+(`velruna_job_*`), which records the job in the store and streams its output
+while it runs. See [exec.md](exec.md) and [jobs.md](jobs.md).
 
 ## Commands
 
