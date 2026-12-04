@@ -71,9 +71,12 @@ content equality, not a semantic "nothing important changed".
 - The command runs with the **invoking user's permissions and environment**.
   velruna adds no sandbox and promises none — isolation is the caller's
   problem.
-- **There is no MCP tool for exec, on purpose.** The MCP server must not
-  spawn processes; exec is a CLI command, and an agent that needs it runs it
-  the way it runs any other command.
+- **There is no MCP tool for exec, on purpose.** `exec` blocks for the whole
+  run and returns one document; it is a CLI command, and an agent that needs it
+  runs it the way it runs any other command. Asynchronous spawning is a
+  different contract — `velruna_job_start` starts a detached worker that
+  records and streams to the store (see [docs/jobs.md](jobs.md)), not a blocking
+  capture inside the MCP process.
 
 ## Exit codes
 

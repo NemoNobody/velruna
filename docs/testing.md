@@ -19,6 +19,16 @@ what was run live against real clusters.
   scripts, wildcard reads with `ignore_unavailable`, search bodies.
 - The fake transport is deliberate: the contract, not OpenSearch itself, is
   where the historical bugs lived (read-after-write, read-only stores).
+- **Async jobs** (`internal/job`, `cmd`) — covered by unit tests around the
+  real process lifecycle: preflight refusal before any spawn, spec round-trip,
+  the async log sink (writer queue, `dropped_chars`, redaction tail), segment
+  rotation and consolidation bounds, GC keeping unconsolidated chunks, the
+  live-vs-lost/limit arithmetic, and a cancel that verifies pid, start time and
+  command line (plus the no-procfs refusal) before signalling. **Worksets**
+  (`internal/model`, `internal/client`, `cmd`) — the phase matrix, lease/staleness,
+  ownership and takeover, optimistic-concurrency conflicts, nested-cycle
+  rejection and post-write rollback, cursor expiry, and the read paths that must
+  not touch the schema marker.
 - **Doc/code drift guards** — `docsync_test.go` (root package) pins the
   surfaces that review rounds kept re-finding stale: the README command/flag
   table against the cobra tree (subcommand alternatives and short flags
@@ -105,6 +115,11 @@ skip unless the flag is set.
 - **Windows Credential Manager policy** (locked store, dismissed prompt) — the
   `windows` CI job does create/read/delete on every push, but these paths are
   unexplored.
+- **Async jobs live** — the CLI smoke suite does not start jobs against the live
+  node: the unit suite exercises the lifecycle against a fake store and real
+  child processes, and the job path was smoke-tested by hand (start, dedup,
+  `--wait`, `--force`, `cancel --force`, `gc --dry-run`), not scripted. A job
+  started through a detached worker is also not covered on a host reboot.
 - The OpenSearch **Dashboards bundle** targets the current OSD line; older OSD
   versions are out of scope by decision: adapting saved objects to every old
   OSD line is a maintenance tax with no paying user.
