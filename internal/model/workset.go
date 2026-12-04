@@ -56,16 +56,19 @@ func AllPhases() []Phase {
 }
 
 // transitions is the structural matrix: which phase changes the workflow
-// permits at all, independent of who is asking. It encodes two rules that are
+// permits at all, independent of who is asking. It encodes the rules that are
 // easy to lose in ad-hoc checks:
 //
 //   - done is reachable only through testing — nothing is "done" that was not
 //     observed to be verified; and
-//   - a finished entry (done, cancelled) never slides back into blocked or
-//     cancelled, so the end states stay terminal for those transitions.
+//   - failed is reachable only from in_progress/blocked and reopens only
+//     through todo/in_progress — a failed attempt is not a verification and
+//     must not regain a claim without a fresh start.
 //
-// Every phase may be released to todo or cancelled, which keeps an abandoned
-// item recoverable by any reader without special-casing per phase.
+// Every phase may be released to todo, so an abandoned item stays recoverable
+// by any reader without per-phase special-casing. Cancelled is the other
+// terminal exit: it is reachable from todo, in_progress, blocked and testing,
+// but not from done or failed (both are already end states).
 var transitions = map[Phase]map[Phase]bool{
 	PhaseTodo: {
 		PhaseTodo:       true,
@@ -181,10 +184,11 @@ func ClaimHeld(from Phase, owner, by string) bool {
 //
 // Parameters: owner is the current claim holder and by the actor (empty by
 // means an unattributed actor, which counts as "not the owner"); phaseAt is
-// the lock's clock — pass Entry.LockAt() so a live lease extends the claim —
-// and takeoverAfter is the silence window and takeover the explicit override.
-// takeoverAfter <= 0 means any phase timestamp strictly in the past is already
-// stale.
+// the staleness deadline and takeoverAfter the grace window added to it — pass
+// Entry.StaleAfter(takeoverAfter) so a live lease is treated as an absolute
+// deadline (grace 0) rather than a clock the window is added to again — and
+// takeover is the explicit override. takeoverAfter <= 0 means any phase
+// timestamp strictly in the past is already stale.
 func TransitionAllowed(from, to Phase, owner, by string, phaseAt, now time.Time, takeoverAfter time.Duration, takeover bool) bool {
 	if !CanTransition(from, to) {
 		return false
@@ -276,17 +280,33 @@ func (e Entry) RefID() string {
 	return e.FactID
 }
 
-// LockAt is the clock the ownership lock and the staleness window run on: the
-// later of PhaseAt and LeaseUntil. A lease is a claim renewal — workset next
-// pushes it forward — so a leased entry must not read as stale while the lease
-// still runs; without a lease the phase timestamp is the only clock. A zero
-// result therefore means "no clock", which IsStale already treats as stale.
+// LockAt is the claim clock: the later of PhaseAt and LeaseUntil. A lease is a
+// claim renewal — workset next pushes it forward — so a leased entry must not
+// read as stale while the lease still runs; without a lease the phase timestamp
+// is the only clock. A zero result therefore means "no clock", which IsStale
+// already treats as stale. For a staleness decision use StaleAfter, which
+// treats a lease as an absolute deadline instead of a clock the takeover
+// window is added to again.
 func (e Entry) LockAt() time.Time {
 	at := e.PhaseAt
 	if e.LeaseUntil != nil && e.LeaseUntil.After(at) {
 		return *e.LeaseUntil
 	}
 	return at
+}
+
+// StaleAfter returns the timestamp after which the entry's claim is stale,
+// together with the grace window to apply to it. A live lease is an absolute
+// deadline: workset next writes lease_until = phase_at + takeover_seconds, so a
+// leased entry is stale once now > lease_until with no further grace. An absent
+// or already-expired lease falls back to the phase clock plus the takeover
+// window. Splitting the two here keeps callers from adding the window twice,
+// which would hold a leased claim for twice the documented lifetime.
+func (e Entry) StaleAfter(takeoverAfter time.Duration) (deadline time.Time, grace time.Duration) {
+	if e.LeaseUntil != nil && e.LeaseUntil.After(e.PhaseAt) {
+		return *e.LeaseUntil, 0
+	}
+	return e.PhaseAt, takeoverAfter
 }
 
 type Entry struct {
@@ -359,7 +379,7 @@ type Workset struct {
 type WorksetJournalEntry struct {
 	WorksetID string `json:"workset_id"`
 	Workset   string `json:"workset"`
-	Op        string `json:"op"` // create|add|remove|rename|delete|phase|takeover|note
+	Op        string `json:"op"` // create|add|remove|rename|delete|phase|takeover|note|priority
 	// Takeover is set only on a move that broke another author's claim:
 	// "explicit" when --takeover was required, "stale" when the claim had
 	// gone quiet past the takeover window. Empty on every other row.

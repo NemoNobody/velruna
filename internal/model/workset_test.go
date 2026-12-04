@@ -621,6 +621,47 @@ func TestEntryLockAt(t *testing.T) {
 	}
 }
 
+// TestEntryStaleAfter pins the lease-as-deadline rule behind the 1×W claim
+// lifetime: a live lease is stale once now > lease_until (no window added
+// again), while an absent or expired lease falls back to phase_at + window.
+func TestEntryStaleAfter(t *testing.T) {
+	now := time.Date(2026, 11, 24, 12, 0, 0, 0, time.UTC)
+	const window = time.Hour
+	phaseAt := now.Add(-10 * time.Minute)
+	live := now.Add(30 * time.Minute)
+	expired := now.Add(-2 * time.Hour) // older than phaseAt: fall back to the phase clock
+
+	// No lease: deadline is phase_at, grace is the full window.
+	deadline, grace := (Entry{PhaseAt: phaseAt}).StaleAfter(window)
+	if !deadline.Equal(phaseAt) || grace != window {
+		t.Fatalf("no lease: StaleAfter = %s, %s; want %s, %s", deadline, grace, phaseAt, window)
+	}
+	// A live lease is an absolute deadline with no further grace.
+	deadline, grace = (Entry{PhaseAt: phaseAt, LeaseUntil: &live}).StaleAfter(window)
+	if !deadline.Equal(live) || grace != 0 {
+		t.Fatalf("live lease: StaleAfter = %s, %s; want %s, 0", deadline, grace, live)
+	}
+	// An expired lease (older than the phase clock) falls back to phase_at.
+	deadline, grace = (Entry{PhaseAt: phaseAt, LeaseUntil: &expired}).StaleAfter(window)
+	if !deadline.Equal(phaseAt) || grace != window {
+		t.Fatalf("expired lease: StaleAfter = %s, %s; want %s, %s", deadline, grace, phaseAt, window)
+	}
+
+	// Boundary: the deadline itself is not stale; strictly past it is. The live
+	// lease holds the claim for exactly one window, not two.
+	if IsStale(live, live, 0) {
+		t.Error("exactly at lease_until must not be stale (strict >)")
+	}
+	if !IsStale(live, live.Add(time.Nanosecond), 0) {
+		t.Error("one nanosecond past lease_until must be stale")
+	}
+	// The double-count the fix removes: stale at lease_until + window would hold
+	// the claim for 2×W. With grace 0 the same instant is already stale.
+	if !IsStale(live, live.Add(window), 0) {
+		t.Error("a leased claim must be stale one window past phase_at (1×W), not 2×W")
+	}
+}
+
 // TestPruneCursors pins the lazy cursor TTL: strictly older cursors go, the
 // boundary and "no expiry" stay, and the removed list is sorted so two runs
 // render the same page.

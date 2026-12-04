@@ -198,8 +198,10 @@ func (c *Client) ListWorksets(ctx context.Context, project string) ([]*model.Wor
 //
 // WorksetNames create nested references (v2): each name resolves to a stable
 // workset id, and a reference that would close a cycle is refused before any
-// write. A mixed batch (facts and worksets) is one CAS write, like a batch of
-// facts.
+// write. The pre-write check is check-then-act, so a concurrent add of the
+// reverse edge can slip in and close a cycle; the write is therefore re-checked
+// afterwards and the whole add rolled back when one formed. A mixed
+// batch (facts and worksets) is one CAS write, like a batch of facts.
 //
 // A CAS conflict re-reads and recomputes the batch (three retries, like
 // SetPhases): adding is idempotent, so a concurrent writer must not turn a
@@ -318,6 +320,8 @@ func (c *Client) AddEntries(ctx context.Context, name string, in WorksetAdd) (*m
 		}
 		if len(added) == 0 {
 			// Every reference was already there: no document write, no journal rows.
+			// Cursors are pruned lazily on an effective document change, so a no-op
+			// add skips pruning too (the next real write picks it up).
 			return ws, nil
 		}
 		ws.Entries = append(ws.Entries, added...)
@@ -333,12 +337,97 @@ func (c *Client) AddEntries(ctx context.Context, name string, in WorksetAdd) (*m
 			lastErr = err
 			continue
 		}
+		// The pre-write cycle check is check-then-act: two concurrent adds
+		// (W -> C and C -> W) can both pass it and both commit, closing a cycle.
+		// Re-validate after the write and roll the just-added reference back when
+		// the reverse edge landed in between. The rollback is itself a CAS write,
+		// so a writer that slips in after it can still close a cycle — this
+		// narrows the race rather than eliminating it.
+		var cycleRefs []string
+		var cycleChain []string
+		for _, e := range added {
+			if e.EffectiveKind() != model.KindWorkset || e.WorksetID == "" {
+				continue
+			}
+			chain, cyclic, cerr := c.reachesWorkset(ctx, e.WorksetID, ws.ID)
+			if cerr != nil {
+				return ws, fmt.Errorf("add entries: post-write cycle check for %q: %w", e.WorksetID, cerr)
+			}
+			if cyclic {
+				cycleRefs = append(cycleRefs, e.WorksetID)
+				if cycleChain == nil {
+					cycleChain = append(chain, ws.Name)
+				}
+			}
+		}
+		if len(cycleRefs) > 0 {
+			// Roll back the WHOLE batch, not just the cyclic links: the facts and
+			// non-cyclic worksets added by this call would otherwise stay in the
+			// document with no journal row (this path returns before the journal
+			// write), and a half-applied add that also errors is the worst of both.
+			if rerr := c.rollbackAddedEntries(ctx, ws.ID, added); rerr != nil {
+				return ws, fmt.Errorf("add entries: workset %q formed a cycle with a concurrent add and the rollback failed: %w", ws.Name, rerr)
+			}
+			return ws, contractErrorf("add entries: workset %q would create a cycle (%s): a concurrent writer added the reverse edge, so the whole add was rolled back",
+				ws.Name, strings.Join(cycleChain, " -> "))
+		}
 		if jerr := c.appendWorksetJournals(ctx, journal); jerr != nil {
 			return ws, fmt.Errorf("add entries: workset %q was updated, the journal entry lagged: %w", ws.Name, jerr)
 		}
 		return ws, nil
 	}
 	return nil, lastErr
+}
+
+// rollbackAddedEntries removes the entries this call just appended after a
+// post-write cycle re-check found a cycle. It is a best-effort CAS write (a
+// concurrent writer may change the document again), so it re-reads and retries
+// like the other mutations. Entries are matched on kind+reference id, and only
+// the references in `added` are dropped: an entry another writer added between
+// our write and this rollback with the same reference is the one exception, and
+// it is indistinguishable from ours by design (a reference is unique per
+// workset).
+func (c *Client) rollbackAddedEntries(ctx context.Context, wsID string, added []model.Entry) error {
+	drop := make(map[string]struct{}, len(added))
+	for _, e := range added {
+		drop[string(e.EffectiveKind())+"|"+e.RefID()] = struct{}{}
+	}
+	const retries = 3
+	var lastErr error
+	for attempt := 0; attempt <= retries; attempt++ {
+		cur, seqNo, primaryTerm, err := c.getWorksetVersion(ctx, wsID)
+		if err != nil {
+			return err
+		}
+		kept := make([]model.Entry, 0, len(cur.Entries))
+		removed := false
+		for _, e := range cur.Entries {
+			if _, ok := drop[string(e.EffectiveKind())+"|"+e.RefID()]; ok {
+				removed = true
+				continue
+			}
+			kept = append(kept, e)
+		}
+		if !removed {
+			// Already gone (a concurrent rollback or removal): nothing to undo.
+			return nil
+		}
+		cur.Entries = kept
+		now := time.Now().UTC()
+		cur.UpdatedAt = now
+		cur.Version++
+		model.PruneCursors(cur.Cursors, now, c.worksetCursorTTL())
+		model.EvictCursors(cur.Cursors, model.MaxCursors)
+		if err := c.putWorksetCAS(ctx, cur, seqNo, primaryTerm, "rollback cycle add"); err != nil {
+			if !errors.Is(err, ErrWorksetConflict) {
+				return err
+			}
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+	return lastErr
 }
 
 // RemoveEntries drops facts from a workset. Absent fact ids are skipped, so a
@@ -469,9 +558,10 @@ func (c *Client) SetPhases(ctx context.Context, name string, in WorksetPhaseChan
 			// A claim written by next is author@host; the same author without the
 			// host still owns it for phase changes.
 			lockOwner := claimOwnerFor(e.PhaseBy, in.By)
-			// LockAt folds a live lease into the claim clock: a leased entry is not
-			// stale just because phase_at is old.
-			lockAt := e.LockAt()
+			// A lease is an absolute deadline: staleness runs from lease_until
+			// (not phase_at plus the window again), so the claim is held for one
+			// takeover window, not two.
+			staleAt, staleGrace := e.StaleAfter(takeoverAfter)
 			if e.Phase == in.To && !model.ClaimHeld(e.Phase, lockOwner, in.By) {
 				// Repeating the same phase is a no-op: a retry for the owner, and an
 				// unlocked phase (todo/testing/done/cancelled/failed) has no claim to
@@ -484,8 +574,8 @@ func (c *Client) SetPhases(ctx context.Context, name string, in WorksetPhaseChan
 				plan = append(plan, planItem{idx: idx, from: e.Phase, phaseChange: false})
 				continue
 			}
-			if !model.TransitionAllowed(e.Phase, in.To, lockOwner, in.By, lockAt, now, takeoverAfter, in.Takeover) {
-				if model.Locked(e.Phase, in.To, lockOwner, in.By, lockAt, now, takeoverAfter) {
+			if !model.TransitionAllowed(e.Phase, in.To, lockOwner, in.By, staleAt, now, staleGrace, in.Takeover) {
+				if model.Locked(e.Phase, in.To, lockOwner, in.By, staleAt, now, staleGrace) {
 					lease := ""
 					if e.LeaseUntil != nil {
 						lease = " lease_until=" + e.LeaseUntil.UTC().Format(time.RFC3339)
@@ -499,7 +589,7 @@ func (c *Client) SetPhases(ctx context.Context, name string, in WorksetPhaseChan
 			// the strict rule (staleness included) refuses them. A claim crossed
 			// without the flag is a stale takeover: the holder went quiet past the
 			// window and the move needed neither the flag nor a release to todo.
-			takeoverRequired := !model.TransitionAllowed(e.Phase, in.To, lockOwner, in.By, lockAt, now, takeoverAfter, false)
+			takeoverRequired := !model.TransitionAllowed(e.Phase, in.To, lockOwner, in.By, staleAt, now, staleGrace, false)
 			takeover := ""
 			if model.ClaimHeld(e.Phase, lockOwner, in.By) && in.To != model.PhaseTodo {
 				if takeoverRequired {
@@ -534,32 +624,52 @@ func (c *Client) SetPhases(ctx context.Context, name string, in WorksetPhaseChan
 			if in.Note != "" {
 				e.Note = in.Note
 			}
-			op := "phase"
-			switch {
-			case !p.phaseChange && in.Note == "":
-				op = "priority"
-			case !p.phaseChange:
-				op = "note"
-			case p.takeoverRequired:
-				op = "takeover"
-			}
-			row := model.WorksetJournalEntry{
-				WorksetID: ws.ID,
-				Workset:   ws.Name,
-				Op:        op,
-				Takeover:  p.takeover,
-				FactID:    e.RefID(),
-				Note:      in.Note,
-				By:        in.By,
-				At:        now,
-			}
 			if p.phaseChange {
 				// From/To describe a movement. A note/priority update leaves the phase
 				// where it was, and writing from==to would read as a real transition in
 				// the audit.
-				row.From, row.To = p.from, in.To
+				op := "phase"
+				if p.takeoverRequired {
+					op = "takeover"
+				}
+				journal = append(journal, model.WorksetJournalEntry{
+					WorksetID: ws.ID,
+					Workset:   ws.Name,
+					Op:        op,
+					Takeover:  p.takeover,
+					FactID:    e.RefID(),
+					From:      p.from,
+					To:        in.To,
+					Note:      in.Note,
+					By:        in.By,
+					At:        now,
+				})
+				continue
 			}
-			journal = append(journal, row)
+			// An attribute update on an unchanged phase: note and priority are
+			// distinct facts, so a call that changes both journals both rows instead
+			// of letting the note row hide the priority change.
+			if in.Note != "" {
+				journal = append(journal, model.WorksetJournalEntry{
+					WorksetID: ws.ID,
+					Workset:   ws.Name,
+					Op:        "note",
+					FactID:    e.RefID(),
+					Note:      in.Note,
+					By:        in.By,
+					At:        now,
+				})
+			}
+			if in.Priority != nil {
+				journal = append(journal, model.WorksetJournalEntry{
+					WorksetID: ws.ID,
+					Workset:   ws.Name,
+					Op:        "priority",
+					FactID:    e.RefID(),
+					By:        in.By,
+					At:        now,
+				})
+			}
 		}
 		ws.UpdatedAt = now
 		if in.By != "" {
@@ -624,6 +734,8 @@ func (c *Client) RenameWorkset(ctx context.Context, name, newName, by string) (*
 		oldName := ws.Name
 		ws.Aliases = appendWorksetAlias(ws.Aliases, oldName, target)
 		ws.Name = target
+		model.PruneCursors(ws.Cursors, now, c.worksetCursorTTL())
+		model.EvictCursors(ws.Cursors, model.MaxCursors)
 		ws.UpdatedAt = now
 		if by != "" {
 			ws.UpdatedBy = by
@@ -726,6 +838,9 @@ func (c *Client) SetCursor(ctx context.Context, name string, in CursorInput) (*m
 			changed = true
 		}
 		if !changed {
+			// A clear of an already-absent cursor writes nothing, so cursor pruning
+			// (which is lazy, piggy-backed on an effective change) waits for the
+			// next real cursor move.
 			return ws, nil
 		}
 		model.PruneCursors(ws.Cursors, now, c.worksetCursorTTL())
@@ -811,14 +926,15 @@ func (c *Client) NextEntry(ctx context.Context, name, by, host string, takeover 
 		e := &ws.Entries[idx]
 		from, oldOwner := e.Phase, e.PhaseBy
 		lockOwner := claimOwnerFor(oldOwner, by)
-		// A live lease renews the claim, so staleness runs from max(phase_at,
-		// lease_until) rather than from the phase change alone.
-		lockAt := e.LockAt()
-		if !model.TransitionAllowed(from, model.PhaseInProgress, lockOwner, by, lockAt, now, window, takeover) {
+		// A lease is an absolute deadline: staleness runs from lease_until (not
+		// phase_at plus the window again), so the claim is held for one takeover
+		// window, not two.
+		staleAt, staleGrace := e.StaleAfter(window)
+		if !model.TransitionAllowed(from, model.PhaseInProgress, lockOwner, by, staleAt, now, staleGrace, takeover) {
 			return nil, nil, fmt.Errorf("%w: workset %q ref %q: phase_by=%q phase_at=%s: use --takeover to break the claim",
 				ErrWorksetLocked, ws.Name, e.RefID(), oldOwner, e.PhaseAt.UTC().Format(time.RFC3339))
 		}
-		takeoverRequired := !model.TransitionAllowed(from, model.PhaseInProgress, lockOwner, by, lockAt, now, window, false)
+		takeoverRequired := !model.TransitionAllowed(from, model.PhaseInProgress, lockOwner, by, staleAt, now, staleGrace, false)
 		e.Phase = model.PhaseInProgress
 		e.PhaseBy = claimBy
 		e.PhaseAt = now
@@ -1012,7 +1128,7 @@ func (c *Client) GetWorksetByID(ctx context.Context, id string) (*model.Workset,
 // WorksetCheckFinding is one problem found by CheckWorkset.
 type WorksetCheckFinding struct {
 	// Kind is cycle | dangling_workset | missing_fact | duplicate |
-	// empty_reference.
+	// empty_reference | invalid_kind.
 	Kind   string
 	Parent string   // workset that owns the broken or duplicated reference
 	Ref    string   // reference label (fact id, workset id or workset name)
@@ -1032,8 +1148,9 @@ func (r *WorksetCheckReport) Clean() bool { return r != nil && len(r.Findings) =
 
 // CheckWorkset walks a workset and its nested workset references read-only and
 // reports cycles, dangling workset links, references to missing facts,
-// duplicate references and entries that carry no reference id at all. The walk
-// is a DFS with a visited set (a DAG node is inspected once) and an on-path set
+// duplicate references, entries that carry no reference id at all, and entries
+// with an unknown reference kind. The walk is a DFS with a visited set (a DAG
+// node is inspected once) and an on-path set
 // (a back edge is a cycle, and the finding names the closed chain and the
 // workset that owns it).
 func (c *Client) CheckWorkset(ctx context.Context, name string) (*WorksetCheckReport, error) {
@@ -1061,6 +1178,20 @@ func (c *Client) CheckWorkset(ctx context.Context, name string) (*WorksetCheckRe
 		seen := make(map[string]int, len(ws.Entries))
 		for _, e := range ws.Entries {
 			rep.Entries++
+			if !model.ValidKind(e.Kind) {
+				// A non-empty kind that is neither fact nor workset decodes as a fact
+				// with an empty id, so report the real cause instead of misreading it
+				// as a dangling reference.
+				ref := e.WorksetID
+				if ref == "" {
+					ref = e.FactID
+				}
+				rep.Findings = append(rep.Findings, WorksetCheckFinding{
+					Kind: "invalid_kind", Parent: ws.Name, Ref: ref, Chain: appendPath(nil, chain...),
+					Detail: fmt.Sprintf("the entry carries an unknown reference kind %q (want fact or workset): re-add the entry", e.Kind),
+				})
+				continue
+			}
 			if e.RefID() == "" {
 				// No id: the reference cannot be resolved or followed. This is the
 				// signature of a v2 entry rewritten by an older binary, which drops

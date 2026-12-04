@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/NemoNobody/velruna/internal/client"
 	"github.com/NemoNobody/velruna/internal/model"
 )
 
@@ -225,5 +226,63 @@ func TestWorksetEntryViewCarriesKind(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("nested entry view missing %s: %s", want, out)
 		}
+	}
+}
+
+// TestExpandWorksetChildrenLevelParentAndCycles pins the expanded-child shape:
+// every child carries level and parent_id so an agent can reconstruct the tree
+// from the flat list, and a shared/cycle edge is kept as an already_shown
+// marker instead of being silently dropped.
+func TestExpandWorksetChildrenLevelParentAndCycles(t *testing.T) {
+	docs := map[string]*model.Workset{
+		"root": {ID: "root", Name: "root", Project: "p", Entries: []model.Entry{
+			{Kind: model.KindWorkset, WorksetID: "b"},
+			{Kind: model.KindWorkset, WorksetID: "c"},
+		}},
+		"b": {ID: "b", Name: "b", Project: "p", Entries: []model.Entry{
+			{Kind: model.KindWorkset, WorksetID: "d"},
+			{Kind: model.KindWorkset, WorksetID: "root"},
+		}},
+		"c": {ID: "c", Name: "c", Project: "p", Entries: []model.Entry{
+			{Kind: model.KindWorkset, WorksetID: "d"},
+		}},
+		"d": {ID: "d", Name: "d", Project: "p", Entries: []model.Entry{
+			{FactID: "f1", Phase: model.PhaseTodo},
+		}},
+	}
+	load := func(id string) (*model.Workset, error) {
+		if ws, ok := docs[id]; ok {
+			return ws, nil
+		}
+		return nil, client.ErrWorksetNotFound
+	}
+
+	children, err := expandWorksetChildren(docs["root"], 2, false, load)
+	if err != nil {
+		t.Fatalf("expandWorksetChildren: %v", err)
+	}
+	byID := map[string][]worksetChildView{}
+	for _, ch := range children {
+		byID[ch.ID] = append(byID[ch.ID], ch)
+	}
+	if b := byID["b"]; len(b) != 1 || b[0].Level != 1 || b[0].ParentID != "root" || b[0].AlreadyShown {
+		t.Errorf("b = %+v, want level 1 parent root", b)
+	}
+	if c := byID["c"]; len(c) != 1 || c[0].Level != 1 || c[0].ParentID != "root" || c[0].AlreadyShown {
+		t.Errorf("c = %+v, want level 1 parent root", c)
+	}
+	ds := byID["d"]
+	if len(ds) != 2 {
+		t.Fatalf("d occurrences = %d, want 2 (one full, one already-shown)", len(ds))
+	}
+	if ds[0].Level != 2 || ds[0].ParentID != "b" || ds[0].AlreadyShown {
+		t.Errorf("d[0] = %+v, want level 2 parent b not already-shown", ds[0])
+	}
+	if !ds[1].AlreadyShown || ds[1].ParentID != "c" || ds[1].Level != 2 {
+		t.Errorf("d[1] = %+v, want already-shown from c at level 2", ds[1])
+	}
+	roots := byID["root"]
+	if len(roots) != 1 || !roots[0].AlreadyShown || roots[0].Level != 2 || roots[0].ParentID != "b" {
+		t.Errorf("root back-edge = %+v, want one already-shown marker at level 2 from b", roots)
 	}
 }
