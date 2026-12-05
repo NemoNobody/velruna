@@ -6,6 +6,30 @@ under `## Unreleased`; the release commit moves that section under its version
 number (`.github/workflows/release.yml` reads the heading to build the release
 notes).
 
+## Unreleased
+
+### Added
+
+- `velruna rules` and the `velruna_rules` MCP tool: read the agent rule pack
+  embedded in the binary (version, commit and the sha256 of the whole file
+  attached; `--full --with-frontmatter` reproduces that file byte for byte).
+  The text is advisory — on-disk project and personal rules outrank it, and it
+  does not expand permissions or scope (the pack's incident-mitigation carve-out
+  is its only pre-authorized exception). The CLI prints the Main section,
+  including its advisory banner, to stdout and the caveat to stderr, so
+  `velruna rules > AGENTS.md` is a clean, self-framed file; `--section`,
+  `--full`, `--json` and `--with-frontmatter` (with `--full`, for a `SKILL.md`)
+  shape the output. Both surfaces read only the embedded pack — never the
+  store, the network, or stored `@rules` — so they work when the store is down.
+  Planned as 0.10.1: an additive tool shipped in a patch (owner decision;
+  strict SemVer would call it a minor).
+
+### Changed
+
+- The MCP `instructions` string now names the docs cache, detached jobs and
+  shared worksets alongside the facts store, and points at `velruna_rules` for
+  the full advisory contract and precedence.
+
 ## v0.10.0 — 2026-12-04
 
 ### Added

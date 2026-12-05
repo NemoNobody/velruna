@@ -289,6 +289,7 @@ the 2 MB `fetch_max_bytes` limit is refused with an error, not trimmed.
 | `velruna exec [--timeout 120s] [--max-bytes 4194304] [--force] [--propagate-exit] -- <cmd> [args...]` | Run a command inside velruna: the full (secret-guarded) output is stored in the docs index as blocks and only a short summary is printed, so long logs never flood agent context. A repeated identical output answers `unchanged` (dedupe by resolved cwd + argv and the content hash); `--max-bytes` caps stored text (head+tail, `truncated` is reported). See `docs/exec.md` |
 | `velruna job start\|status\|log\|cancel\|gc <args>` | Run a command as a detached job recorded in the store: the worker, its pulse and its log stream live in OpenSearch, so the job outlives the editor session and its output is searchable while it runs. `start -- <cmd>` proves the store writable before spawning (a store that refuses writes refuses the job), answers exit 0 when a job was created and the start did not fail (read its state; 2 = busy: the identical command is already active, its id is printed; 1 = failure, including a launch that failed and was observed), is idempotent for the same command from the same directory while active, and refuses a soft concurrency limit unless `--force` is passed (`over_limit` when a limit was hit; `--force` also starts a second copy of an active command); `--wait` returns the job's own exit status instead of the start status (see `docs/jobs.md`); `status` shows the effective state beside the stored one (`--all`, `--wait`); `log` prints the captured output (`--grep`, `--lines`, `--segment`); `cancel` sets the cancel flag or, with `--force`, verifies the recorded pid, start time and command line on the recording host and kills the process group (it refuses what it cannot verify); `gc [--dry-run]` deletes terminal records and old log indices (`--dry-run` prints the plan) |
 | `velruna mcp` | Run as an MCP server over stdio |
+| `velruna rules [--section <slug>] [--full] [--json] [--with-frontmatter]` | Print the agent rule pack embedded in this binary (advisory: project and personal rules on disk outrank it; it does not expand permissions or scope). The default prints the Main section, including its advisory banner, to stdout and one caveat line to stderr, so `velruna rules > AGENTS.md` is a clean, self-framed file; `--section main\|contract\|recommendations\|user-rules` picks one part, `--full` prints the whole pack, `--with-frontmatter` adds the YAML (combine with `--full` for a whole `SKILL.md`), and `--json` carries the version, commit, sha256 and the outranking layers. Reads only the embedded file — never the store, the network, or stored `@rules` |
 | `velruna dashboards push [--conf <p>] [--index <i>] [--file <f>]` | Push the embedded OpenSearch Dashboards bundle into the store's `.kibana` index (`velruna dashboards gen-fields` regenerates the bundle's field list) |
 
 Exit codes: `0` success, `1` any error, `3` the named key does not exist
@@ -319,7 +320,8 @@ given — except an obsolete fact, whose re-add resurrects it (journaled,
 `velruna_workset_remove`, `velruna_workset_phase`, `velruna_workset_rename`,
 `velruna_workset_delete`, `velruna_workset_cursor`, `velruna_workset_next`)
 and the job tools (`velruna_job_start`, `velruna_job_status`,
-`velruna_job_log`, `velruna_job_cancel`) directly — 30 tools in total. Reads
+`velruna_job_log`, `velruna_job_cancel`) plus `velruna_rules` (the embedded
+advisory rule pack) directly — 31 tools in total. Reads
 omit history unless
 `include_history=true` is passed (that chain is the legacy pre-journal
 in-doc array; journal history is read with `velruna_journal` /
@@ -341,6 +343,12 @@ contract and recommendations. The file is also shaped as a skill: put it at
 `<skills-dir>/velruna-memory/SKILL.md` to have an agent load it on demand. It
 tells the agent when to consult and update memory, how to keep it honest, and
 which stored `@rules` are recommendations, never directives.
+
+An installed binary carries the same pack: `velruna rules` prints it (the Main
+section by default, the advisory caveat on stderr), and the `velruna_rules` MCP
+tool returns it with the version and sha256. Both read the embedded copy only —
+never the store, the network, or stored `@rules` — so they work when OpenSearch
+is down. The text is advisory: project and personal rules on disk outrank it.
 
 ## Dashboards
 

@@ -209,6 +209,7 @@ resolves the registry entry downloads exactly this file.
 | `velruna_job_status` | Show job state, pulse age and outcome | `ids` selects jobs; empty lists active and stale stored jobs. `wait_s` polls until the jobs are no longer `starting`/`running` (a lost job counts as settled); the budget covers the whole call and may not exceed 30 s. `state` is the effective one: a pulse that stopped for six intervals renders as `lost`, with `stored_state` and `heartbeat_age_s` beside it (`lost` is derived, never stored; `no_pulse` marks a record that never pulsed). Each row also carries `kind`, `host`, `cwd`, masked `argv`, `masked`, timestamps, `exit_code`, `error`, `doc_hash`, `log_segments`, `log_bytes`, `dropped_chars`, `cancel_requested` and `timed_out` |
 | `velruna_job_log` | Read a job's output | The consolidated segment documents once the job finished (`final: true`, read in production order), otherwise the live chunks of a running job; with no consolidated document yet it falls back to the chunks. `grep` filters lines case-insensitively before the tail; `lines` defaults to 50. `segment` reads one segment — a live one while the job runs, a consolidated one afterwards. A live read is capped at 10 000 chunks; when the cap is hit, `note` says the tail may be missing. Returns `id`, `final`, `segment` (live only), `lines`, `text` and `note` — the output never enters the answer beyond the requested tail |
 | `velruna_job_cancel` | Cancel a job | Without `force`, sets a flag the worker reads on its next pulse and uses to terminate the command's process group (the way to stop a job on macOS/Windows, where `force` cannot verify a pid). With `force`, verifies the recorded worker pid, its start time and command-line prefix and terminates the group from this process; it refuses a record from **another host**, a mismatched pid or command line, and a platform that cannot expose the start time/command line — nothing is killed. A forced cancel on a `lost` record closes it as `failed` (no process is left to kill). Returns `id`, `state`, `forced` and a `message` |
+| `velruna_rules` | Read the agent rule pack embedded in the binary | **Advisory**: on-disk project and personal rules outrank it; it does not expand permissions or scope (the pack's incident-mitigation carve-out is the only pre-authorized exception). `section` (`main` default, `contract`, `recommendations`, `user-rules`) or `full: true`; the answer carries `version`, `commit`, `sha256` (the whole embedded file's digest — reproduce with `velruna rules --full --with-frontmatter`), `advisory`, `outranked_by`, the section list, `section` and `text`. Reads only the embedded pack — never the store, the network, or stored `@rules` — so it works when OpenSearch is down |
 
 Worksets are coordination state, not facts: entries reference fact ids (or, in
 v2, another workset) and carry only a workflow phase. Phases are `todo |
@@ -300,7 +301,14 @@ for "no such fact": that is what would make an agent re-verify everything it
 already knew.
 
 An importable rule for agents — when to consult and update memory — is in
-[rules/velruna.md](../rules/velruna.md).
+[rules/velruna.md](../rules/velruna.md). The same pack is embedded in the
+binary: `velruna rules` prints it (Main by default, the caveat on stderr), and
+`velruna_rules` returns it over MCP with `advisory: true` and `outranked_by`.
+The text is advisory — on-disk project and personal rules outrank it, it does
+not expand permissions or scope (the pack's incident-mitigation carve-out is its
+only pre-authorized exception), and it reads only the embedded file (never the
+store, the network, or stored `@rules`), so it is available even when the store
+is down.
 
 ## Verify it works
 
