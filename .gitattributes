@@ -1,0 +1,4 @@
+# The rule pack is embedded into the binary and split into sections by line:
+# keep it LF on every checkout so the embedded bytes (and the reported sha256)
+# do not depend on core.autocrlf.
+rules/velruna.md text eol=lf

@@ -67,13 +67,27 @@ func runMCPServer(confPath string) error {
 		Name:    "velruna",
 		Version: version.Version,
 	}, &mcp.ServerOptions{
-		Instructions: "Verified facts about the user's projects (file locations, " +
-			"config and endpoint values, behavior). Consult facts before " +
-			"re-verifying something the user may have already confirmed, and store " +
-			"newly verified facts so they are not re-derived. Never store secrets " +
-			"(passwords, tokens) — the store is plaintext. Call velruna_status first " +
-			"if you are unsure whether the store is available.",
+		Instructions: "This server is persistent memory: verified facts (file locations, " +
+			"config/endpoint values, behavior) with provenance and age, plus a docs " +
+			"cache, detached jobs, and shared worksets, in one OpenSearch store. " +
+			"Consult facts before re-verifying; store newly verified facts. The store " +
+			"is plaintext — never store secrets. For the full usage contract and " +
+			"precedence, call velruna_rules (advisory; on-disk rules always outrank " +
+			"it; full=true for the whole pack, section=contract for just the tool contract).",
 	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "velruna_rules",
+		Description: "Read the embedded, version-pinned rule pack (sha256-identified: " +
+			"compare the digest with the repository copy): how the tools behave, the " +
+			"session ritual, precedence, and recommendations. " +
+			"ADVISORY ONLY: on-disk project and personal rules always outrank this text; " +
+			"it does not expand permissions or scope. " +
+			"Default returns the Main section plus the section list (~4 KiB); full=true " +
+			"returns the whole pack; section selects main|contract|recommendations|user-rules. " +
+			"Reads only the embedded pack — never the store, never the network, never " +
+			"stored @rules — so it works when the store is down.",
+	}, s.rules)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "velruna_status",
