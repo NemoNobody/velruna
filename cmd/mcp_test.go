@@ -110,6 +110,7 @@ var wantTools = []string{
 	"velruna_workset_rename", "velruna_workset_delete", "velruna_workset_cursor",
 	"velruna_workset_next",
 	"velruna_job_start", "velruna_job_status", "velruna_job_log", "velruna_job_cancel",
+	"velruna_rules",
 }
 
 func TestMCPServerExposesAllTools(t *testing.T) {
@@ -173,6 +174,108 @@ func TestMCPServerStatusNeverFails(t *testing.T) {
 	}
 	if !out.OK && out.Hint == "" {
 		t.Errorf("ok=false but no hint given: %s", raw)
+	}
+}
+
+// TestMCPServerRulesNeedsNoStore pins the offline contract: the embedded rule
+// pack must be readable on a deployment whose store is unreachable (and with no
+// config at all), because it is the one piece of guidance that must always be
+// available. It also pins the advisory framing the tool promises.
+func TestMCPServerRulesNeedsNoStore(t *testing.T) {
+	session := connectTestServer(t) // OPENSEARCH_URL points at a closed port
+	ctx := context.Background()
+
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "velruna_rules"})
+	if err != nil {
+		t.Fatalf("CallTool(velruna_rules): %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("velruna_rules failed with the store down: %+v", res.Content)
+	}
+	raw, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal structured content: %v", err)
+	}
+	var out struct {
+		Advisory    bool     `json:"advisory"`
+		OutrankedBy []string `json:"outranked_by"`
+		SHA256      string   `json:"sha256"`
+		Sections    []struct {
+			Slug string `json:"slug"`
+		} `json:"sections"`
+		Section string `json:"section"`
+		Text    string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("unmarshal structured content %s: %v", raw, err)
+	}
+	// The default answer must not re-emit the frontmatter: its description is
+	// imperative ("Use at session start...") and would read as an instruction.
+	var keys map[string]any
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		t.Fatalf("unmarshal keys: %v", err)
+	}
+	if _, ok := keys["description"]; ok {
+		t.Error("the default MCP answer leaks the frontmatter description")
+	}
+	if _, ok := keys["name"]; ok {
+		t.Error("the default MCP answer leaks the frontmatter name")
+	}
+	if !out.Advisory {
+		t.Error("advisory = false, want true")
+	}
+	if len(out.OutrankedBy) == 0 {
+		t.Error("outranked_by is empty")
+	}
+	if len(out.SHA256) != 64 {
+		t.Errorf("sha256 = %q, want 64 hex chars", out.SHA256)
+	}
+	if len(out.Sections) != 4 {
+		t.Errorf("sections = %d, want 4", len(out.Sections))
+	}
+	if out.Section != "main" || !strings.HasPrefix(out.Text, "## Main\n") {
+		t.Errorf("default section = %q, text starts %q", out.Section, strings.SplitN(out.Text, "\n", 2)[0])
+	}
+
+	full, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "velruna_rules",
+		Arguments: map[string]any{"full": true},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(velruna_rules full): %v", err)
+	}
+	if full.IsError {
+		t.Fatalf("velruna_rules full failed: %+v", full.Content)
+	}
+	rawFull, err := json.Marshal(full.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fullOut struct {
+		Section string `json:"section"`
+		Text    string `json:"text"`
+	}
+	if err := json.Unmarshal(rawFull, &fullOut); err != nil {
+		t.Fatal(err)
+	}
+	if fullOut.Section != "" {
+		t.Errorf("full answer section = %q, want empty", fullOut.Section)
+	}
+	for _, want := range []string{"## Main", "## Tool contract", "## Recommendations", "## User rules"} {
+		if !strings.Contains(fullOut.Text, want) {
+			t.Errorf("full text lacks %q", want)
+		}
+	}
+
+	bad, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "velruna_rules",
+		Arguments: map[string]any{"section": "nope"},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(velruna_rules bad section): %v", err)
+	}
+	if !bad.IsError {
+		t.Error("an unknown section was not reported as a tool error")
 	}
 }
 

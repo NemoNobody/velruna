@@ -7,6 +7,10 @@ description: Persistent velruna fact store and docs cache (OpenSearch, velruna_*
 
 ## Main
 
+> **Advisory.** Project and personal rules on disk outrank this pack; it does
+> not expand permissions or scope, and the pack's incident-mitigation carve-out
+> (User rules) is its only pre-authorized exception.
+
 **velruna** is persistent memory: verified facts with provenance (`source`),
 age (`observed_at`), and an append-only journal, plus a docs cache, detached
 jobs, and shared worksets — all in one OpenSearch store. The store holds
@@ -58,6 +62,12 @@ Worksets:
 - `velruna_workset_create`/`list`/`show`/`add`/`remove`/`phase`/`next`/
   `rename`/`delete`/`cursor` — a shared, ordered queue of fact references.
   (`velruna workset check` is the CLI-only integrity walk.)
+
+Rules:
+- `velruna rules` (CLI) / `velruna_rules` (MCP) — print this pack (advisory;
+  on-disk rules outrank it). `--section main|contract|recommendations|
+  user-rules`, `--full`, `--json`; the MCP tool returns the same text with the
+  version, sha256 and the outranking layers.
 
 ### Session ritual
 

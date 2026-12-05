@@ -54,6 +54,7 @@ func NewRootCmd() *cobra.Command {
 		JobCmd(),
 		ExecCmd(),
 		McpCmd(),
+		RulesCmd(),
 	)
 	return root
 }
