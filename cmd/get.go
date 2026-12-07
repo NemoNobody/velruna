@@ -70,6 +70,14 @@ func printFact(w io.Writer, f *model.Fact, now time.Time, history bool, entries 
 	b.WriteString("key: ")
 	b.WriteString(strconv.Quote(f.Key))
 	b.WriteString("\n")
+	if f.FactID != "" {
+		// The stable identity other commands reference (velruna workset add
+		// takes fact ids): facts stored before the field existed render
+		// nothing rather than an empty id line.
+		b.WriteString("id: ")
+		b.WriteString(f.FactID)
+		b.WriteString("\n")
+	}
 	b.WriteString("value: ")
 	b.WriteString(displaySafe(f.Value, true))
 	b.WriteString("\n")
