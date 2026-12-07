@@ -46,6 +46,7 @@ func newConfirmerViews(in []model.Confirmer) []confirmerView {
 // value is one velruna_get away.
 type factView struct {
 	Key          string            `json:"key" jsonschema:"stable fact key, e.g. proj:foo:loc:bar.py"`
+	FactID       string            `json:"fact_id,omitempty" jsonschema:"stable fact identity (what velruna_workset_add references; the journal entries of this key carry the same id); absent for facts stored before the field existed"`
 	Value        string            `json:"value,omitempty" jsonschema:"the fact itself (compact mode: only a 100-rune head when the fact has no summary)"`
 	Category     string            `json:"category" jsonschema:"location | config | endpoint | behavior | context_map | recipe | rule"`
 	Project      string            `json:"project" jsonschema:"project name, or 'global'"`
@@ -106,6 +107,7 @@ func truncRunes(s string, n int) string {
 func newFactView(f model.Fact, includeHistory, compact bool) factView {
 	v := factView{
 		Key:          f.Key,
+		FactID:       f.FactID,
 		Value:        f.Value,
 		Category:     f.Category,
 		Project:      f.Project,

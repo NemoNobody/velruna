@@ -989,6 +989,7 @@ func TestNewFactViewCarriesTimeAndHistory(t *testing.T) {
 		Status:     "obsolete",
 		Source:     "experiment",
 		Notes:      "note",
+		FactID:     "fid-1",
 		ObservedAt: observed,
 		History: []model.HistoryEntry{
 			{Value: "old", ObservedAt: observed.Add(-time.Hour), Source: "tool:read_file"},
@@ -1002,6 +1003,14 @@ func TestNewFactViewCarriesTimeAndHistory(t *testing.T) {
 	}
 	if v.Status != "obsolete" || v.Notes != "note" {
 		t.Errorf("status/notes not carried: %+v", v)
+	}
+	// The fact id is identity (velruna_workset_add references it): it rides
+	// every row shape, compact included, and stays absent for pre-id facts.
+	if v.FactID != "fid-1" {
+		t.Errorf("FactID = %q, want fid-1", v.FactID)
+	}
+	if compactID := newFactView(f, false, true).FactID; compactID != "fid-1" {
+		t.Errorf("compact FactID = %q, want fid-1 (identity is not authorship)", compactID)
 	}
 	if len(v.History) != 2 {
 		t.Fatalf("history len = %d, want 2", len(v.History))
@@ -1050,6 +1059,9 @@ func TestNewFactViewCarriesTimeAndHistory(t *testing.T) {
 	empty := newFactView(model.Fact{Key: "k", Value: "v"}, false, false)
 	if empty.ObservedAt != "" {
 		t.Errorf("zero ObservedAt must map to empty string, got %q", empty.ObservedAt)
+	}
+	if empty.FactID != "" {
+		t.Errorf("a pre-id fact must carry no id, got %q", empty.FactID)
 	}
 	if len(empty.History) != 0 {
 		t.Errorf("empty history must stay empty, got %v", empty.History)
