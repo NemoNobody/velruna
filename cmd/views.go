@@ -174,4 +174,8 @@ type factsOutput struct {
 	// answer from a subset it cannot see.
 	Truncated bool `json:"truncated,omitempty" jsonschema:"true when the store matched more facts than this page (the requested limit for search; the navigation cap 1000 for list/keys): for search raise the limit (max 50) before narrowing, for list/keys narrow the query (prefix/project/status); absent means complete"`
 	Skipped   int  `json:"skipped,omitempty" jsonschema:"hits the store returned whose content failed to decode (index corruption): report to the user, never silently drop"`
+	// Notes carries filter diagnostics the store reported for THIS answer
+	// (e.g. the author filter is analyzed on a store whose author field is not
+	// keyword). Absent when there is nothing to say: old answers stay identical.
+	Notes []string `json:"notes,omitempty" jsonschema:"filter diagnostics from the store (e.g. the author filter is analyzed on this store): absent when there is nothing to say"`
 }

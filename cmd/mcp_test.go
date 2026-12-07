@@ -1384,3 +1384,100 @@ func TestMCPAddBatchEnsuresIndexOnce(t *testing.T) {
 		t.Fatalf("index checks = %d, want 1 (one client per batch)", got)
 	}
 }
+
+// TestMCPServerNavFiltersOffline pins that the activity window and the author
+// filter are shape errors on both read edges: a malformed window is refused
+// before any store contact (the fake host must never appear in the error).
+func TestMCPServerNavFiltersOffline(t *testing.T) {
+	session := connectTestServer(t, "OPENSEARCH_URL=https://127.0.0.1:9")
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+		want string
+	}{
+		{"velruna_search", map[string]any{"query": "q", "since": "garbage"}, "RFC3339"},
+		{"velruna_search", map[string]any{"query": "q", "since": "2026-12-07T00:00:00Z", "until": "2026-12-01T00:00:00Z"}, "since is after until"},
+		{"velruna_list", map[string]any{"project": "p", "since": "yesterday"}, "RFC3339"},
+		{"velruna_list", map[string]any{"project": "p", "since": "2026-12-07T00:00:00Z", "until": "2026-12-01T00:00:00Z"}, "since is after until"},
+	} {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tc.tool, Arguments: tc.args})
+		if err != nil {
+			t.Fatalf("CallTool(%s): %v", tc.tool, err)
+		}
+		if !res.IsError {
+			t.Fatalf("%s accepted a malformed window: %+v", tc.tool, tc.args)
+		}
+		text := toolText(res)
+		if !strings.Contains(text, tc.want) {
+			t.Errorf("%s error must mention %q, got: %s", tc.tool, tc.want, text)
+		}
+		if strings.Contains(text, "127.0.0.1:9") {
+			t.Errorf("%s validation ran after the store was reached: %s", tc.tool, text)
+		}
+	}
+}
+
+// TestMCPSearchAuthorDriftNoteSurfaced pins the answer-side half of the
+// author filter: on a store whose author field is not keyword, the search
+// answer carries the analyzed-match caveat in notes; on a keyword store the
+// answer stays silent. The store never refuses — the note is the honesty.
+func TestMCPSearchAuthorDriftNoteSurfaced(t *testing.T) {
+	newFake := func(authorType string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodHead:
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodGet && r.URL.Path == "/velruna/_mapping":
+				_, _ = io.WriteString(w, `{"velruna":{"mappings":{"properties":{"author":{"type":"`+authorType+`"}}}}}`)
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/_search"):
+				_, _ = io.WriteString(w, `{"took":1,"hits":{"total":{"value":0,"relation":"eq"},"hits":[]}}`)
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, `{"status":500,"error":"unexpected: `+r.Method+` `+r.URL.Path+`"}`)
+			}
+		}))
+	}
+
+	t.Run("text store carries the note", func(t *testing.T) {
+		fake := newFake("text")
+		t.Cleanup(fake.Close)
+		session := connectTestServer(t, "OPENSEARCH_URL="+fake.URL)
+		res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "velruna_search",
+			Arguments: map[string]any{"query": "q", "author": "mrnobody"},
+		})
+		if err != nil {
+			t.Fatalf("CallTool(velruna_search): %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("search failed: %s", toolText(res))
+		}
+		raw, _ := json.Marshal(res.StructuredContent)
+		if !strings.Contains(string(raw), `"notes"`) || !strings.Contains(string(raw), "analyzed") {
+			t.Fatalf("want the analyzed-match note, got: %s", raw)
+		}
+	})
+
+	t.Run("keyword store stays silent", func(t *testing.T) {
+		fake := newFake("keyword")
+		t.Cleanup(fake.Close)
+		session := connectTestServer(t, "OPENSEARCH_URL="+fake.URL)
+		res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "velruna_search",
+			Arguments: map[string]any{"query": "q", "author": "mrnobody"},
+		})
+		if err != nil {
+			t.Fatalf("CallTool(velruna_search): %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("search failed: %s", toolText(res))
+		}
+		raw, _ := json.Marshal(res.StructuredContent)
+		if strings.Contains(string(raw), `"notes"`) {
+			t.Fatalf("a keyword store must not carry the note, got: %s", raw)
+		}
+	})
+}

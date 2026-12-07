@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -19,6 +20,9 @@ var searchFlags struct {
 	category string
 	status   string
 	keyword  string
+	since    string
+	until    string
+	author   string
 	limit    int
 }
 
@@ -55,6 +59,19 @@ func SearchCmd() *cobra.Command {
 			if serr != nil {
 				fatalErr(serr)
 			}
+			// The activity window and the author are shape errors: refuse them
+			// before any store contact (the same order as the status filter).
+			since, serr := parseRFC3339Bound("search", "--since", searchFlags.since)
+			if serr != nil {
+				fatalErr(serr)
+			}
+			until, uerr := parseRFC3339Bound("search", "--until", searchFlags.until)
+			if uerr != nil {
+				fatalErr(uerr)
+			}
+			if !since.IsZero() && !until.IsZero() && since.After(until) {
+				fatalErr(errors.New("search: --since is after --until"))
+			}
 			ctx := context.Background()
 			c, err := newClient()
 			if err != nil {
@@ -74,7 +91,8 @@ func SearchCmd() *cobra.Command {
 				}
 				keyword = kw[0]
 			}
-			facts, meta, err := c.Search(ctx, query, strings.TrimSpace(searchFlags.project), strings.ToLower(strings.TrimSpace(searchFlags.category)), status, keyword, client.NavFilters{}, searchFlags.limit)
+			f := client.NavFilters{Since: since, Until: until, Author: strings.TrimSpace(searchFlags.author)}
+			facts, meta, err := c.Search(ctx, query, strings.TrimSpace(searchFlags.project), strings.ToLower(strings.TrimSpace(searchFlags.category)), status, keyword, f, searchFlags.limit)
 			if err != nil {
 				fatalErr(err)
 			}
@@ -83,6 +101,11 @@ func SearchCmd() *cobra.Command {
 					fatalErr(err)
 				}
 				if err := noteSkipped(os.Stdout, meta); err != nil {
+					fatalErr(err)
+				}
+				// The drift caveat matters most on a zero: a silent zero under an
+				// analyzed author filter reads like "no facts by this author".
+				if err := noteFilters(os.Stdout, meta); err != nil {
 					fatalErr(err)
 				}
 				return
@@ -109,12 +132,31 @@ func SearchCmd() *cobra.Command {
 			if err := noteSkipped(os.Stdout, meta); err != nil {
 				fatalErr(err)
 			}
+			if err := noteFilters(os.Stdout, meta); err != nil {
+				fatalErr(err)
+			}
 		},
 	}
 	cmd.Flags().StringVarP(&searchFlags.project, "project", "p", "", "project name")
 	cmd.Flags().StringVarP(&searchFlags.category, "category", "c", "", "category")
 	cmd.Flags().StringVarP(&searchFlags.status, "status", "s", "verified", "status filter: verified, obsolete, any")
 	cmd.Flags().StringVar(&searchFlags.keyword, "keyword", "", "tag filter: exact keyword match (stored tags are lowercase single tokens)")
+	cmd.Flags().StringVar(&searchFlags.since, "since", "", "only facts whose updated_at is at or after this RFC3339 timestamp (e.g. 2026-12-01T00:00:00Z)")
+	cmd.Flags().StringVar(&searchFlags.until, "until", "", "only facts whose updated_at is at or before this RFC3339 timestamp")
+	cmd.Flags().StringVar(&searchFlags.author, "author", "", "only facts written by this author label (exact on a current store; analyzed on a pre-marker store — the answer notes which)")
 	cmd.Flags().IntVar(&searchFlags.limit, "limit", 10, "max hits to return (0 = up to 1000)")
 	return cmd
+}
+
+// noteFilters prints the filter diagnostics (SearchMeta.Notes) the way the
+// truncation/skipped notes are printed: one "note:" line each, after the
+// results — the author-filter caveat on a drifted store belongs where the
+// reader already looks for qualifications.
+func noteFilters(w io.Writer, meta client.SearchMeta) error {
+	for _, n := range meta.Notes {
+		if err := writeLine(w, "note: "+n); err != nil {
+			return err
+		}
+	}
+	return nil
 }
