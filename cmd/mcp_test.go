@@ -1481,3 +1481,38 @@ func TestMCPSearchAuthorDriftNoteSurfaced(t *testing.T) {
 		}
 	})
 }
+
+// TestMCPAddValueWarnNote pins the MCP write answer: with a lowered threshold
+// the add is accepted and the soft warning rides the note (the hard limit is
+// the cluster's http.max_content_length, not velruna's).
+func TestMCPAddValueWarnNote(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/velruna":
+			w.WriteHeader(http.StatusOK) // the facts index exists
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/velruna/_doc/"):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":{"type":"document_missing_exception","reason":"no such document","index":"velruna"},"status":404}`)
+		default:
+			_, _ = io.WriteString(w, `{"_index":"velruna","_id":"k","_version":1,"_seq_no":0,"_primary_term":1,"result":"created"}`)
+		}
+	}))
+	t.Cleanup(fake.Close)
+
+	session := connectTestServer(t, "OPENSEARCH_URL="+fake.URL, "VELRUNA_VALUE_WARN_BYTES=8")
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "velruna_add",
+		Arguments: map[string]any{"key": "k", "value": "hello world value", "category": "config"},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(velruna_add): %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("the accepted write must not be a tool error: %s", toolText(res))
+	}
+	raw, _ := json.Marshal(res.StructuredContent)
+	if !strings.Contains(string(raw), "value_warn_bytes") || !strings.Contains(string(raw), "http.max_content_length") {
+		t.Fatalf("the note must carry the warning, got: %s", raw)
+	}
+}

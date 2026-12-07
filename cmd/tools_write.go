@@ -190,6 +190,14 @@ func (s *mcpServer) addOne(ctx context.Context, cfg *config.Config, c *client.Cl
 			out.Note += "; the passed summary was ignored (the stored value was unchanged; velruna_patch changes a summary without a new version)"
 		}
 	}
+	// The soft value threshold: the write is accepted, the answer says so (the
+	// hard limit is the cluster's http.max_content_length, not velruna's).
+	if w := valueWarnNote(cfg, in.Value, res.Created || res.Changed); w != "" {
+		if out.Note != "" {
+			out.Note += "; "
+		}
+		out.Note += w
+	}
 	return out, nil
 }
 
@@ -424,6 +432,16 @@ func (s *mcpServer) patchOne(ctx context.Context, cfg *config.Config, c *client.
 	out := patchOutput{Key: in.Key, Changed: res.Changed, Status: res.Status, Reverified: res.Reverified, Redactions: res.Redactions}
 	if !res.Changed {
 		out.Note = "qualifier-only touch: observed_at and the journal untouched, the fact keeps aging (re-verify when stale)"
+	}
+	// The soft value threshold on a value-carrying patch (the addOne rule):
+	// accepted, but the answer says so.
+	if in.Value != "" && res.Changed {
+		if w := valueWarnNote(cfg, in.Value, true); w != "" {
+			if out.Note != "" {
+				out.Note += "; "
+			}
+			out.Note += w
+		}
 	}
 	return out, nil
 }

@@ -114,6 +114,9 @@ func AddCmd() *cobra.Command {
 			// touch the guard's value/summary rows never landed, and echoing them
 			// would claim a shortening that did not happen (round-23 finding).
 			b.WriteString(redactionLines(res.Redactions))
+			if w := valueWarnNote(cfg, value, res.Created || res.Changed); w != "" {
+				b.WriteString("note: " + w + "\n")
+			}
 			if _, err := io.WriteString(os.Stdout, b.String()); err != nil {
 				fatalErr(err)
 			}
@@ -133,6 +136,23 @@ func AddCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&addFlags.allowSecret, "allow-secret", false,
 		"confirm the flagged text is not a secret (secret_guard=ask only, after user approval)")
 	return cmd
+}
+
+// valueWarnNote is the soft-threshold warning for a stored value: the write
+// is accepted, the answer says so. The effective hard limit is the cluster's
+// http.max_content_length (default 100MB, configurable per deployment —
+// velruna cannot enforce it from the client); this warning exists so an
+// accidental dump is noticed long before it. stored=false (a same-value
+// touch wrote nothing) and threshold 0 (off) stay silent.
+func valueWarnNote(cfg *config.Config, value string, stored bool) string {
+	if !stored || cfg == nil || cfg.ValueWarnBytes <= 0 {
+		return ""
+	}
+	n := int64(len(value))
+	if n <= cfg.ValueWarnBytes {
+		return ""
+	}
+	return fmt.Sprintf("stored value is %d bytes, above value_warn_bytes (%d); stored anyway — the effective hard limit is the cluster's http.max_content_length", n, cfg.ValueWarnBytes)
 }
 
 // addSummaryNote is the dropped-summary hint line ("" when nothing was

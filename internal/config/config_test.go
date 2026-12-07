@@ -284,6 +284,36 @@ func TestLoadConfig_ValueWarnBytes(t *testing.T) {
 			t.Fatalf("LoadConfig = %v, want a value_warn_bytes error", err)
 		}
 	})
+
+	t.Run("env override wins", func(t *testing.T) {
+		dir := t.TempDir()
+		restore := chdir(t, dir)
+		defer restore()
+		clearEnv(t)
+		fc := filepath.Join(dir, "velruna.conf")
+		if err := os.WriteFile(fc, []byte(`{"value_warn_bytes": 4096}`), 0644); err != nil {
+			t.Fatalf("write velruna.conf: %v", err)
+		}
+		t.Setenv("VELRUNA_VALUE_WARN_BYTES", "1234")
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.ValueWarnBytes != 1234 {
+			t.Errorf("ValueWarnBytes = %d, want the env's 1234", cfg.ValueWarnBytes)
+		}
+	})
+
+	t.Run("env negative is an error", func(t *testing.T) {
+		dir := t.TempDir()
+		restore := chdir(t, dir)
+		defer restore()
+		clearEnv(t)
+		t.Setenv("VELRUNA_VALUE_WARN_BYTES", "-5")
+		if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "VELRUNA_VALUE_WARN_BYTES") {
+			t.Fatalf("LoadConfig = %v, want a VELRUNA_VALUE_WARN_BYTES error", err)
+		}
+	})
 }
 
 func TestLoadConfig_NoFileNoEnv(t *testing.T) {
