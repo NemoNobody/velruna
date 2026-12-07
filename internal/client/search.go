@@ -5,18 +5,38 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
+	"sync"
+	"time"
 
 	"github.com/NemoNobody/velruna/internal/model"
 
 	"github.com/opensearch-project/opensearch-go/v4/opensearchapi"
 )
 
+// NavFilters narrows a search or a project listing by activity window and
+// authorship. The zero value means "no filter". Since/Until bound updated_at
+// (activity — "what moved in this window"), with the same RFC3339 semantics
+// the journal window uses at the edge. Author is an authorship label; see
+// annotateAuthorFilter for the drifted-store caveat the answer carries.
+type NavFilters struct {
+	Since  time.Time
+	Until  time.Time
+	Author string
+}
+
 // Search performs a keyword search, capped to limit hits. limit <= 0 means
 // "no caller cap": the size is then NavSizeCap (1000), not the server's
 // default of 10, which would silently truncate. Relevance order is
-// OpenSearch's.
-func (c *Client) Search(ctx context.Context, query, project, category, status, keyword string, limit int) ([]model.Fact, SearchMeta, error) {
-	return c.search(ctx, buildSearchBody(query, project, category, status, keyword, limit))
+// OpenSearch's. f narrows by activity window and author (zero = no filter).
+func (c *Client) Search(ctx context.Context, query, project, category, status, keyword string, f NavFilters, limit int) ([]model.Fact, SearchMeta, error) {
+	facts, meta, err := c.search(ctx, buildSearchBody(query, project, category, status, keyword, f, limit))
+	if err != nil {
+		return facts, meta, err
+	}
+	c.annotateAuthorFilter(ctx, &meta, f.Author)
+	return facts, meta, nil
 }
 
 // List returns all facts for a project whose key starts with prefix.
@@ -26,12 +46,17 @@ func (c *Client) Search(ctx context.Context, query, project, category, status, k
 // sort: "updated" (newest activity first — the session-start use-case: what
 // moved since last time) or "key" (stable navigation order). Facts written
 // before updated_at existed sort last under "updated" (missing:_last).
-func (c *Client) List(ctx context.Context, project, prefix, sort string) ([]model.Fact, SearchMeta, error) {
+func (c *Client) List(ctx context.Context, project, prefix, sort string, f NavFilters) ([]model.Fact, SearchMeta, error) {
 	p, err := NormalizePrefix(prefix)
 	if err != nil {
 		return nil, SearchMeta{}, err
 	}
-	return c.search(ctx, buildProjectBody(project, p, sort))
+	facts, meta, err := c.search(ctx, buildProjectBody(project, p, sort, f))
+	if err != nil {
+		return facts, meta, err
+	}
+	c.annotateAuthorFilter(ctx, &meta, f.Author)
+	return facts, meta, nil
 }
 
 // Keys returns facts whose key matches a prefix and/or a substring, across
@@ -55,7 +80,7 @@ func (c *Client) Keys(ctx context.Context, prefix, match, project, status string
 // buildSearchBody builds the search query body for a keyword search.
 // The result budget matters as soon as one index holds bulk text (docs):
 // an uncapped search ships every hit into the caller's context.
-func buildSearchBody(query string, project, category, status, keyword string, limit int) map[string]interface{} {
+func buildSearchBody(query string, project, category, status, keyword string, f NavFilters, limit int) map[string]interface{} {
 	filters := []map[string]interface{}{}
 	if project != "" {
 		filters = append(filters, map[string]interface{}{"term": map[string]interface{}{"project": project}})
@@ -70,6 +95,7 @@ func buildSearchBody(query string, project, category, status, keyword string, li
 		// A term filter on the keyword array: exact tag match, no analysis.
 		filters = append(filters, map[string]interface{}{"term": map[string]interface{}{"keywords": keyword}})
 	}
+	filters = applyNavFilters(filters, f)
 	boolQuery := map[string]interface{}{
 		"must": map[string]interface{}{
 			// multi_match treats the query as text. query_string would parse
@@ -108,7 +134,7 @@ const NavSizeCap = 1000
 
 // buildProjectBody builds the search query body for a project lookup,
 // optionally narrowed to a key prefix.
-func buildProjectBody(project, prefix, sort string) map[string]interface{} {
+func buildProjectBody(project, prefix, sort string, f NavFilters) map[string]interface{} {
 	filters := []map[string]interface{}{
 		{"term": map[string]interface{}{"project": project}},
 	}
@@ -117,6 +143,7 @@ func buildProjectBody(project, prefix, sort string) map[string]interface{} {
 			"prefix": map[string]interface{}{"key": prefix},
 		})
 	}
+	filters = applyNavFilters(filters, f)
 	body := map[string]interface{}{
 		"query":            map[string]interface{}{"bool": map[string]interface{}{"filter": filters}},
 		"size":             NavSizeCap,
@@ -164,9 +191,113 @@ func buildKeysBody(prefix, match, project, status string) map[string]interface{}
 // Total is the cluster-side match count (the honest truncation signal: a
 // page exactly filling the cap is a complete result), Skipped counts hits
 // whose _source failed to decode — index corruption must never be silent.
+// Notes carries filter diagnostics the answer edges surface (e.g. the
+// author-filter caveat on a store whose author field is not keyword).
 type SearchMeta struct {
 	Total   int
 	Skipped int
+	Notes   []string
+}
+
+// applyNavFilters appends the activity-window and authorship clauses.
+func applyNavFilters(filters []map[string]interface{}, f NavFilters) []map[string]interface{} {
+	if !f.Since.IsZero() || !f.Until.IsZero() {
+		range_ := map[string]interface{}{}
+		if !f.Since.IsZero() {
+			range_["gte"] = f.Since.Format(time.RFC3339)
+		}
+		if !f.Until.IsZero() {
+			range_["lte"] = f.Until.Format(time.RFC3339)
+		}
+		filters = append(filters, map[string]interface{}{
+			"range": map[string]interface{}{"updated_at": range_},
+		})
+	}
+	if f.Author != "" {
+		// match, not term: author is keyword in a current store (exact match on
+		// the whole label) but text in a pre-marker store (analyzed). match
+		// behaves correctly on both; term would silently miss on the drifted
+		// one. annotateAuthorFilter tells the caller which store this is.
+		filters = append(filters, map[string]interface{}{
+			"match": map[string]interface{}{"author": f.Author},
+		})
+	}
+	return filters
+}
+
+// authorTypeCache memoizes the stored author field type per index for the
+// process lifetime: the mapping cannot change in place (a re-index is a new
+// store in practice), and the MCP server builds a fresh client per call, so
+// a per-client cache would repeat the mapping read on every filtered call.
+var (
+	authorTypeMu    sync.Mutex
+	authorTypeCache = map[string]string{}
+)
+
+// resetAuthorTypeCache drops the process-wide author-type memo. Tests call it
+// between subtests that pin different stored types for the same index name.
+func resetAuthorTypeCache() {
+	authorTypeMu.Lock()
+	defer authorTypeMu.Unlock()
+	authorTypeCache = map[string]string{}
+}
+
+// annotateAuthorFilter adds the drift caveat when the store's author field is
+// not keyword: the match filter is then analyzed (single-token authors match
+// exactly, multi-word authors loosely). The mapping read happens only when an
+// author filter is in use, and only once per index per process.
+func (c *Client) annotateAuthorFilter(ctx context.Context, meta *SearchMeta, author string) {
+	if author == "" {
+		return
+	}
+	t := c.authorFieldType(ctx)
+	if t == "" || t == "keyword" {
+		return
+	}
+	meta.Notes = append(meta.Notes, "author filter is analyzed on this store (author is "+t+", not keyword): single-token authors match exactly, multi-word authors match loosely; velruna_status reports the mapping drift")
+}
+
+// authorFieldType returns the stored type of the author field for this client's
+// index ("", keyword, text, ...). "" when the read failed or the field is
+// absent: a missing hint is better than a wrong one.
+func (c *Client) authorFieldType(ctx context.Context) string {
+	authorTypeMu.Lock()
+	if t, ok := authorTypeCache[c.cfg.IndexName]; ok {
+		authorTypeMu.Unlock()
+		return t
+	}
+	authorTypeMu.Unlock()
+	t := c.readAuthorType(ctx)
+	if t != "" {
+		authorTypeMu.Lock()
+		authorTypeCache[c.cfg.IndexName] = t
+		authorTypeMu.Unlock()
+	}
+	return t
+}
+
+// readAuthorType reads the facts-index mapping once and reports the stored
+// type of the author field.
+func (c *Client) readAuthorType(ctx context.Context) string {
+	path := "/" + url.PathEscape(c.cfg.IndexName) + "/_mapping"
+	status, body, err := c.doSavedObjectRequest(ctx, http.MethodGet, path, nil)
+	if err != nil || status != http.StatusOK {
+		return ""
+	}
+	var res map[string]struct {
+		Mappings struct {
+			Properties map[string]storedMappingField `json:"properties"`
+		} `json:"mappings"`
+	}
+	if err := json.Unmarshal([]byte(body), &res); err != nil {
+		return ""
+	}
+	for _, m := range res {
+		if fld, ok := m.Mappings.Properties["author"]; ok {
+			return storedType(fld)
+		}
+	}
+	return ""
 }
 
 // search executes a search and returns the matching facts with meta.

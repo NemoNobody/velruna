@@ -78,7 +78,7 @@ func (s *mcpServer) search(ctx context.Context, req *mcp.CallToolRequest, in sea
 	if err != nil {
 		return nil, factsOutput{}, storeError("velruna_search", err)
 	}
-	facts, meta, err := c.Search(ctx, in.Query, in.Project, in.Category, status, keyword, limit)
+	facts, meta, err := c.Search(ctx, in.Query, in.Project, in.Category, status, keyword, client.NavFilters{}, limit)
 	if err != nil {
 		return nil, factsOutput{}, storeError("velruna_search", err)
 	}
@@ -239,7 +239,7 @@ func (s *mcpServer) list(ctx context.Context, req *mcp.CallToolRequest, in listI
 	if err != nil {
 		return nil, factsOutput{}, storeError("velruna_list", err)
 	}
-	facts, meta, err := c.List(ctx, in.Project, in.Prefix, sort)
+	facts, meta, err := c.List(ctx, in.Project, in.Prefix, sort, client.NavFilters{})
 	if err != nil {
 		return nil, factsOutput{}, storeError("velruna_list", err)
 	}

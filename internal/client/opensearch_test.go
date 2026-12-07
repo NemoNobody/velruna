@@ -11,7 +11,7 @@ import (
 )
 
 func TestBuildSearchBody_NoFilters(t *testing.T) {
-	got := buildSearchBody("hello world", "", "", "", "", 0)
+	got := buildSearchBody("hello world", "", "", "", "", NavFilters{}, 0)
 	q := got["query"].(map[string]interface{})
 	boolQ := q["bool"].(map[string]interface{})
 	must := boolQ["must"].(map[string]interface{})
@@ -34,7 +34,7 @@ func TestBuildSearchBody_NoFilters(t *testing.T) {
 }
 
 func TestBuildSearchBody_Limit(t *testing.T) {
-	got := buildSearchBody("hello", "", "", "", "", 7)
+	got := buildSearchBody("hello", "", "", "", "", NavFilters{}, 7)
 	if size, ok := got["size"].(int); !ok || size != 7 {
 		t.Errorf("size = %v, want 7", got["size"])
 	}
@@ -44,7 +44,7 @@ func TestBuildSearchBody_Limit(t *testing.T) {
 // returns an arbitrary 10-hit subset with no truncation signal.
 func TestBuildNavBodiesSizeCapped(t *testing.T) {
 	bodies := map[string]map[string]interface{}{
-		"project": buildProjectBody("p", "", "key"),
+		"project": buildProjectBody("p", "", "key", NavFilters{}),
 		"keys":    buildKeysBody("p:", "", "", ""),
 	}
 	for name, body := range bodies {
@@ -55,7 +55,7 @@ func TestBuildNavBodiesSizeCapped(t *testing.T) {
 }
 
 func TestBuildSearchBody_AllFilters(t *testing.T) {
-	got := buildSearchBody("hello", "proj1", "config", "verified", "", 0)
+	got := buildSearchBody("hello", "proj1", "config", "verified", "", NavFilters{}, 0)
 	q := got["query"].(map[string]interface{})
 	boolQ := q["bool"].(map[string]interface{})
 	must := boolQ["must"].(map[string]interface{})
@@ -96,7 +96,7 @@ func TestBuildSearchBody_AllFilters(t *testing.T) {
 }
 
 func TestBuildSearchBody_SingleFilter(t *testing.T) {
-	got := buildSearchBody("hello", "", "config", "", "", 0)
+	got := buildSearchBody("hello", "", "config", "", "", NavFilters{}, 0)
 	q := got["query"].(map[string]interface{})
 	boolQ := q["bool"].(map[string]interface{})
 	must := boolQ["must"].(map[string]interface{})
@@ -123,7 +123,7 @@ func TestBuildSearchBody_SingleFilter(t *testing.T) {
 // TestBuildSearchBody_KeywordFilter pins that the tag filter is a plain term on
 // the keywords array (exact match on the stored canonical, no analysis).
 func TestBuildSearchBody_KeywordFilter(t *testing.T) {
-	got := buildSearchBody("hello", "", "", "", "perf", 0)
+	got := buildSearchBody("hello", "", "", "", "perf", NavFilters{}, 0)
 	q := got["query"].(map[string]interface{})
 	boolQ := q["bool"].(map[string]interface{})
 	filters, ok := boolQ["filter"].([]map[string]interface{})
@@ -137,7 +137,7 @@ func TestBuildSearchBody_KeywordFilter(t *testing.T) {
 }
 
 func TestBuildProjectBody(t *testing.T) {
-	got := buildProjectBody("proj1", "", "key")
+	got := buildProjectBody("proj1", "", "key", NavFilters{})
 	q := got["query"].(map[string]interface{})
 	b := q["bool"].(map[string]interface{})
 	filters := b["filter"].([]map[string]interface{})
@@ -149,7 +149,7 @@ func TestBuildProjectBody(t *testing.T) {
 		t.Errorf("project = %v, want proj1", term["project"])
 	}
 
-	got = buildProjectBody("proj1", "proj1:state:", "key")
+	got = buildProjectBody("proj1", "proj1:state:", "key", NavFilters{})
 	q = got["query"].(map[string]interface{})
 	b = q["bool"].(map[string]interface{})
 	filters = b["filter"].([]map[string]interface{})
@@ -297,7 +297,7 @@ func TestBuildIndexBody_ValidJSON(t *testing.T) {
 // by last activity (newest first, undated docs last — legacy facts must not
 // hijack the top), anything else keeps the stable key-ascending navigation.
 func TestBuildProjectBodySort(t *testing.T) {
-	got := buildProjectBody("p", "", "updated")
+	got := buildProjectBody("p", "", "updated", NavFilters{})
 	sort, ok := got["sort"].([]map[string]interface{})
 	if !ok || len(sort) != 1 {
 		t.Fatalf("sort = %v, want one clause", got["sort"])
@@ -307,7 +307,7 @@ func TestBuildProjectBodySort(t *testing.T) {
 		t.Errorf("updated sort clause = %v, want desc with missing:_last", sort[0])
 	}
 
-	got = buildProjectBody("p", "", "key")
+	got = buildProjectBody("p", "", "key", NavFilters{})
 	sort = got["sort"].([]map[string]interface{})
 	key, ok := sort[0]["key"].(map[string]interface{})
 	if !ok || key["order"] != "asc" {
@@ -468,7 +468,7 @@ func TestListSortUpdated(t *testing.T) {
 		return 200, `{"hits":{"total":{"value":0},"hits":[]}}`
 	})
 
-	if _, _, err := c.List(context.Background(), "proj", "", "updated"); err != nil {
+	if _, _, err := c.List(context.Background(), "proj", "", "updated", NavFilters{}); err != nil {
 		t.Fatalf("List: %v", err)
 	}
 	queries := fake.requestsFor("POST", "/velruna/_search")
@@ -479,7 +479,7 @@ func TestListSortUpdated(t *testing.T) {
 		t.Errorf("list query = %s, want updated_at desc sort", queries[0].Body)
 	}
 	// The default stays stable by key.
-	if _, _, err := c.List(context.Background(), "proj", "", ""); err != nil {
+	if _, _, err := c.List(context.Background(), "proj", "", "", NavFilters{}); err != nil {
 		t.Fatalf("List default: %v", err)
 	}
 	queries = fake.requestsFor("POST", "/velruna/_search")
