@@ -168,7 +168,15 @@ func (s *mcpServer) addOne(ctx context.Context, cfg *config.Config, c *client.Cl
 		// item.Error's wording, not by a flag). Do not "simplify"
 		// this away: the batch answer would silently zero what did store.
 		if res.Created || res.Changed {
-			return addOutput{Key: in.Key, Created: res.Created, Changed: res.Changed, Status: f.Status, Redactions: res.Redactions}, writeFailure("velruna_add", err)
+			partial := addOutput{Key: in.Key, Created: res.Created, Changed: res.Changed, Status: f.Status, Redactions: res.Redactions}
+			// The stored value crossed the soft threshold and it DID land (only
+			// the follow-up lagged): the partial answer says so too — the batch
+			// edge copies Note per item (the single edge's typed output is
+			// discarded with the error, the documented partial-success rule).
+			if w := valueWarnNote(cfg, in.Value, true); w != "" {
+				partial.Note = w
+			}
+			return partial, writeFailure("velruna_add", err)
 		}
 		return addOutput{}, writeFailure("velruna_add", err)
 	}
@@ -422,7 +430,15 @@ func (s *mcpServer) patchOne(ctx context.Context, cfg *config.Config, c *client.
 		// flags into its per-item output; do not drop them (see addOne's note —
 		// the single edge cannot show them, the batch edge must).
 		if res.Changed || res.Status != "" {
-			return patchOutput{Key: in.Key, Changed: res.Changed, Status: res.Status, Reverified: res.Reverified, Redactions: res.Redactions}, writeFailure("velruna_patch", err)
+			partial := patchOutput{Key: in.Key, Changed: res.Changed, Status: res.Status, Reverified: res.Reverified, Redactions: res.Redactions}
+			// The value-carrying patch landed above the soft threshold (only the
+			// follow-up lagged): say so on the item (the addOne partial rule).
+			if in.Value != "" && res.Changed {
+				if w := valueWarnNote(cfg, in.Value, true); w != "" {
+					partial.Note = w
+				}
+			}
+			return partial, writeFailure("velruna_patch", err)
 		}
 		return patchOutput{}, writeFailure("velruna_patch", err)
 	}

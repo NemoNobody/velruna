@@ -221,3 +221,47 @@ func TestNavFiltersBodyMarshals(t *testing.T) {
 		t.Fatalf("round-tripped body has %d clauses, want 2: %v", len(filters), filters)
 	}
 }
+
+// TestAuthorTypeCachePerStore pins the cache key after the pro review: two
+// stores reached at DIFFERENT endpoints under the SAME index name must not
+// share the author type. The MCP server reloads its config per call, so an
+// endpoint change without a restart must not serve one cluster's author type
+// (keying on the index name alone did exactly that).
+func TestAuthorTypeCachePerStore(t *testing.T) {
+	resetAuthorTypeCache()
+	t.Cleanup(resetAuthorTypeCache)
+
+	const emptySearch = `{"took":1,"hits":{"total":{"value":0,"relation":"eq"},"hits":[]}}`
+	respond := func(mapping string) func(recordedRequest) (int, string) {
+		return func(r recordedRequest) (int, string) {
+			switch {
+			case r.Method == http.MethodGet && r.Path == "/velruna/_mapping":
+				return http.StatusOK, mapping
+			case r.Method == http.MethodPost && r.Path == "/velruna/_search":
+				return http.StatusOK, emptySearch
+			}
+			return http.StatusInternalServerError, `{"status":500,"error":"unexpected"}`
+		}
+	}
+
+	// Store A: author=text (a drifted store) — the note must appear.
+	cA, _ := newFakeClient(t, respond(`{"velruna":{"mappings":{"properties":{"author":{"type":"text"}}}}}`))
+	_, metaA, err := cA.Search(context.Background(), "q", "", "", "", "", NavFilters{Author: "mrnobody"}, 10)
+	if err != nil {
+		t.Fatalf("Search A: %v", err)
+	}
+	if len(metaA.Notes) == 0 || !strings.Contains(metaA.Notes[0], "analyzed") {
+		t.Errorf("store A (text) must carry the note, got %v", metaA.Notes)
+	}
+
+	// Store B: a DIFFERENT endpoint, the SAME index name, author=keyword —
+	// the cache must not serve store A's type.
+	cB, _ := newFakeClient(t, respond(`{"velruna":{"mappings":{"properties":{"author":{"type":"keyword"}}}}}`))
+	_, metaB, err := cB.Search(context.Background(), "q", "", "", "", "", NavFilters{Author: "mrnobody"}, 10)
+	if err != nil {
+		t.Fatalf("Search B: %v", err)
+	}
+	if len(metaB.Notes) != 0 {
+		t.Errorf("store B (keyword) must stay silent, got %v (cross-store cache poisoning?)", metaB.Notes)
+	}
+}

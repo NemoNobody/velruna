@@ -225,10 +225,14 @@ func applyNavFilters(filters []map[string]interface{}, f NavFilters) []map[strin
 	return filters
 }
 
-// authorTypeCache memoizes the stored author field type per index for the
-// process lifetime: the mapping cannot change in place (a re-index is a new
-// store in practice), and the MCP server builds a fresh client per call, so
-// a per-client cache would repeat the mapping read on every filtered call.
+// authorTypeCache memoizes the stored author field type per STORE (effective
+// node list + index name) for the process lifetime: the mapping cannot change
+// in place (a re-index is a new store in practice), and the MCP server builds
+// a fresh client per call, so a per-client cache would repeat the mapping read
+// on every filtered call. The key follows the storeKey() pattern of the other
+// process-wide gates: keying on the index name alone would serve one cluster's
+// author type to another cluster reached after an endpoint change without a
+// restart (the MCP server reloads its config per call).
 var (
 	authorTypeMu    sync.Mutex
 	authorTypeCache = map[string]string{}
@@ -261,16 +265,21 @@ func (c *Client) annotateAuthorFilter(ctx context.Context, meta *SearchMeta, aut
 // index ("", keyword, text, ...). "" when the read failed or the field is
 // absent: a missing hint is better than a wrong one.
 func (c *Client) authorFieldType(ctx context.Context) string {
+	key := c.storeKey() + "|" + c.cfg.IndexName
 	authorTypeMu.Lock()
-	if t, ok := authorTypeCache[c.cfg.IndexName]; ok {
+	if t, ok := authorTypeCache[key]; ok {
 		authorTypeMu.Unlock()
 		return t
 	}
 	authorTypeMu.Unlock()
+	// A failed read is NOT cached: a transient outage must not pin the store
+	// to "unknown" for the process lifetime, and a persistent one (403) costs
+	// one extra mapping read per author-filtered call — the honest price of
+	// "a missing hint is better than a wrong one".
 	t := c.readAuthorType(ctx)
 	if t != "" {
 		authorTypeMu.Lock()
-		authorTypeCache[c.cfg.IndexName] = t
+		authorTypeCache[key] = t
 		authorTypeMu.Unlock()
 	}
 	return t
