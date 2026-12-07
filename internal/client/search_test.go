@@ -109,8 +109,8 @@ func TestSearchAuthorDriftHint(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			resetAuthorTypeCache()
-			t.Cleanup(resetAuthorTypeCache)
+			// newFakeClient resets the process caches (resetProcessCaches),
+			// including the author-type memo.
 			c, fake := newFakeClient(t, func(r recordedRequest) (int, string) {
 				switch {
 				case r.Method == http.MethodGet && r.Path == "/velruna/_mapping":
@@ -137,8 +137,6 @@ func TestSearchAuthorDriftHint(t *testing.T) {
 	}
 
 	t.Run("no author filter reads no mapping", func(t *testing.T) {
-		resetAuthorTypeCache()
-		t.Cleanup(resetAuthorTypeCache)
 		c, fake := newFakeClient(t, func(r recordedRequest) (int, string) {
 			if r.Method == http.MethodPost && r.Path == "/velruna/_search" {
 				return http.StatusOK, emptySearch
@@ -228,9 +226,6 @@ func TestNavFiltersBodyMarshals(t *testing.T) {
 // endpoint change without a restart must not serve one cluster's author type
 // (keying on the index name alone did exactly that).
 func TestAuthorTypeCachePerStore(t *testing.T) {
-	resetAuthorTypeCache()
-	t.Cleanup(resetAuthorTypeCache)
-
 	const emptySearch = `{"took":1,"hits":{"total":{"value":0,"relation":"eq"},"hits":[]}}`
 	respond := func(mapping string) func(recordedRequest) (int, string) {
 		return func(r recordedRequest) (int, string) {
@@ -244,8 +239,14 @@ func TestAuthorTypeCachePerStore(t *testing.T) {
 		}
 	}
 
-	// Store A: author=text (a drifted store) — the note must appear.
+	// BOTH clients exist before either search: newFakeClient resets the
+	// process caches, so creating store B after store A's search would clear
+	// the memo and the poisoning could not show.
 	cA, _ := newFakeClient(t, respond(`{"velruna":{"mappings":{"properties":{"author":{"type":"text"}}}}}`))
+	cB, _ := newFakeClient(t, respond(`{"velruna":{"mappings":{"properties":{"author":{"type":"keyword"}}}}}`))
+
+	// Store A: author=text (a drifted store) — the note must appear and the
+	// memo now holds store A's type.
 	_, metaA, err := cA.Search(context.Background(), "q", "", "", "", "", NavFilters{Author: "mrnobody"}, 10)
 	if err != nil {
 		t.Fatalf("Search A: %v", err)
@@ -255,8 +256,7 @@ func TestAuthorTypeCachePerStore(t *testing.T) {
 	}
 
 	// Store B: a DIFFERENT endpoint, the SAME index name, author=keyword —
-	// the cache must not serve store A's type.
-	cB, _ := newFakeClient(t, respond(`{"velruna":{"mappings":{"properties":{"author":{"type":"keyword"}}}}}`))
+	// the memo must not serve store A's type.
 	_, metaB, err := cB.Search(context.Background(), "q", "", "", "", "", NavFilters{Author: "mrnobody"}, 10)
 	if err != nil {
 		t.Fatalf("Search B: %v", err)
