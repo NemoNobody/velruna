@@ -1528,3 +1528,55 @@ func TestMCPAddValueWarnNote(t *testing.T) {
 		t.Fatalf("the note must carry the warning, got: %s", raw)
 	}
 }
+
+// TestMCPPatchValueWarnNote pins the patch-side soft threshold: a value patch
+// above the threshold carries the warning; a qualifier-only patch stores no
+// value and stays silent.
+func TestMCPPatchValueWarnNote(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/velruna":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/velruna/_doc/"):
+			_, _ = io.WriteString(w, `{"_index":"velruna","_id":"k","_version":1,"_seq_no":3,"_primary_term":1,"found":true,"_source":{"key":"k","value":"old","category":"config","project":"p","status":"verified"}}`)
+		default:
+			_, _ = io.WriteString(w, `{"_index":"velruna","_id":"k","_version":2,"_seq_no":4,"_primary_term":1,"result":"updated"}`)
+		}
+	}))
+	t.Cleanup(fake.Close)
+
+	session := connectTestServer(t, "OPENSEARCH_URL="+fake.URL, "VELRUNA_VALUE_WARN_BYTES=8")
+
+	// A value patch above the threshold: accepted, warned.
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "velruna_patch",
+		Arguments: map[string]any{"key": "k", "value": "new value above the threshold"},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(velruna_patch): %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("patch failed: %s", toolText(res))
+	}
+	raw, _ := json.Marshal(res.StructuredContent)
+	if !strings.Contains(string(raw), "value_warn_bytes") || !strings.Contains(string(raw), "http.max_content_length") {
+		t.Fatalf("the value patch must carry the warning, got: %s", raw)
+	}
+
+	// A qualifier-only patch stores no value: silent.
+	res, err = session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "velruna_patch",
+		Arguments: map[string]any{"key": "k", "notes_append": "a dated qualifier"},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(velruna_patch): %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("qualifier patch failed: %s", toolText(res))
+	}
+	raw, _ = json.Marshal(res.StructuredContent)
+	if strings.Contains(string(raw), "value_warn_bytes") {
+		t.Fatalf("a qualifier-only patch must stay silent, got: %s", raw)
+	}
+}
