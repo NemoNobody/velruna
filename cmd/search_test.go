@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -116,5 +118,32 @@ func TestCLISearchNavFlags(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestCLISearchDriftNoteEndToEnd pins the note's CLI surface: on a store
+// whose author field is text, the search answer carries the analyzed-match
+// caveat as a note line — the drift feature exists for this surface, so the
+// rendering itself must be pinned (the client level pins meta.Notes, the MCP
+// level pins factsOutput.Notes; this pins the CLI note line).
+func TestCLISearchDriftNoteEndToEnd(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/velruna/_mapping":
+			_, _ = w.Write([]byte(`{"velruna":{"mappings":{"properties":{"author":{"type":"text"}}}}}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/_search"):
+			_, _ = w.Write([]byte(`{"took":1,"hits":{"total":{"value":0,"relation":"eq"},"hits":[]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"acknowledged":true}`))
+		}
+	}))
+	t.Cleanup(fake.Close)
+	out, code := runCLISubprocess(t, fake.URL, "search", "q", "--author", "mrnobody")
+	if code != 0 {
+		t.Fatalf("search exited %d, want 0; output: %s", code, out)
+	}
+	if !strings.Contains(out, "note: author filter is analyzed on this store") {
+		t.Errorf("the CLI answer must carry the drift note, got: %s", out)
 	}
 }
