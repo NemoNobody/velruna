@@ -254,7 +254,7 @@ func (c *Client) annotateAuthorFilter(ctx context.Context, meta *SearchMeta, aut
 	if t == "" || t == "keyword" {
 		return
 	}
-	meta.Notes = append(meta.Notes, "author filter is analyzed on this store (author is "+t+", not keyword): single-token authors match exactly, multi-word authors match loosely; velruna_status reports the mapping drift")
+	meta.Notes = append(meta.Notes, "author filter is analyzed on this store (author is "+t+", not keyword): single-token authors match exactly; multi-token authors (spaces or punctuation) match loosely; velruna_status reports the mapping drift")
 }
 
 // authorFieldType returns the stored type of the author field for this client's
