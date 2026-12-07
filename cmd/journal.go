@@ -145,15 +145,21 @@ the lifetime.`,
 }
 
 // parseJournalBound parses an optional RFC3339 bound for a journal window.
-// A date-only value is refused on purpose: "2026-11-10" silently means local
-// midnight, and the journal is stored in UTC.
 func parseJournalBound(flag, raw string) (time.Time, error) {
+	return parseRFC3339Bound("journal", flag, raw)
+}
+
+// parseRFC3339Bound parses an optional RFC3339 bound for a time window (the
+// journal window, the search/list activity window). A date-only value is
+// refused on purpose: "2026-11-10" silently means local midnight, and the
+// store timestamps are UTC.
+func parseRFC3339Bound(label, flag, raw string) (time.Time, error) {
 	if strings.TrimSpace(raw) == "" {
 		return time.Time{}, nil
 	}
 	t, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
 	if err != nil {
-		return time.Time{}, fmt.Errorf("journal: %s must be RFC3339 (e.g. 2026-11-10T00:00:00Z), got %q", flag, raw)
+		return time.Time{}, fmt.Errorf("%s: %s must be RFC3339 (e.g. 2026-11-10T00:00:00Z), got %q", label, flag, raw)
 	}
 	return t, nil
 }

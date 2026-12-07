@@ -19,6 +19,9 @@ type searchInput struct {
 	Category       string `json:"category,omitempty" jsonschema:"limit results to this category"`
 	Keyword        string `json:"keyword,omitempty" jsonschema:"limit results to facts carrying this exact tag (keywords are stored as lowercase single tokens)"`
 	Status         string `json:"status,omitempty" jsonschema:"limit results to this status: verified (default), obsolete, or any"`
+	Since          string `json:"since,omitempty" jsonschema:"only facts whose updated_at is at or after this RFC3339 timestamp (e.g. 2026-12-01T00:00:00Z) — the activity window, the journal since/until semantics"`
+	Until          string `json:"until,omitempty" jsonschema:"only facts whose updated_at is at or before this RFC3339 timestamp"`
+	Author         string `json:"author,omitempty" jsonschema:"only facts written by this author label (exact on a current store; analyzed on a pre-marker store — the answer's notes say which)"`
 	Limit          int    `json:"limit,omitempty" jsonschema:"max hits to return (default 10, cap 50): the context budget for search results"`
 	IncludeHistory bool   `json:"include_history,omitempty" jsonschema:"include the full history chain (default: current value only); ships only on full rows (compact=false)"`
 	// Compact defaults to true (the velruna_list rule): a search hit is
@@ -55,6 +58,19 @@ func (s *mcpServer) search(ctx context.Context, req *mcp.CallToolRequest, in sea
 	if serr != nil {
 		return nil, factsOutput{}, serr
 	}
+	// The activity window and the author are shape errors: refuse them before
+	// any store contact (the CLI edges validate the same way).
+	since, serr := parseRFC3339Bound("velruna_search", "since", in.Since)
+	if serr != nil {
+		return nil, factsOutput{}, serr
+	}
+	until, uerr := parseRFC3339Bound("velruna_search", "until", in.Until)
+	if uerr != nil {
+		return nil, factsOutput{}, uerr
+	}
+	if !since.IsZero() && !until.IsZero() && since.After(until) {
+		return nil, factsOutput{}, errors.New("velruna_search: since is after until")
+	}
 	// A keyword filter is a term on the stored canonical tags: normalize the
 	// same way the write edge does, or " Perf " answers a silent zero.
 	keyword := ""
@@ -78,7 +94,8 @@ func (s *mcpServer) search(ctx context.Context, req *mcp.CallToolRequest, in sea
 	if err != nil {
 		return nil, factsOutput{}, storeError("velruna_search", err)
 	}
-	facts, meta, err := c.Search(ctx, in.Query, in.Project, in.Category, status, keyword, client.NavFilters{}, limit)
+	f := client.NavFilters{Since: since, Until: until, Author: strings.TrimSpace(in.Author)}
+	facts, meta, err := c.Search(ctx, in.Query, in.Project, in.Category, status, keyword, f, limit)
 	if err != nil {
 		return nil, factsOutput{}, storeError("velruna_search", err)
 	}
@@ -86,6 +103,7 @@ func (s *mcpServer) search(ctx context.Context, req *mcp.CallToolRequest, in sea
 		Count:     len(facts),
 		Truncated: meta.Total > len(facts)+meta.Skipped,
 		Skipped:   meta.Skipped,
+		Notes:     meta.Notes,
 		Facts:     newFactViews(facts, in.IncludeHistory, compact),
 	}
 	if out.Count == 0 {
@@ -186,6 +204,9 @@ type listInput struct {
 	Project        string `json:"project" jsonschema:"project name to list facts for (required, never blank; velruna_keys navigates across projects)"`
 	Prefix         string `json:"prefix,omitempty" jsonschema:"keep only keys starting with this prefix (trailing * allowed), e.g. '<project>:state:'"`
 	Status         string `json:"status,omitempty" jsonschema:"limit results to this status: verified (default), obsolete, or any"`
+	Since          string `json:"since,omitempty" jsonschema:"only facts whose updated_at is at or after this RFC3339 timestamp (e.g. 2026-12-01T00:00:00Z) — the activity window, the journal since/until semantics"`
+	Until          string `json:"until,omitempty" jsonschema:"only facts whose updated_at is at or before this RFC3339 timestamp"`
+	Author         string `json:"author,omitempty" jsonschema:"only facts written by this author label (exact on a current store; analyzed on a pre-marker store — the answer's notes say which)"`
 	IncludeHistory bool   `json:"include_history,omitempty" jsonschema:"include the full history chain (default: current value only)"`
 	// Compact defaults to true: list is a table of contents, and full values
 	// for a whole project are the single most expensive agent call
@@ -235,11 +256,25 @@ func (s *mcpServer) list(ctx context.Context, req *mcp.CallToolRequest, in listI
 	if serr != nil {
 		return nil, factsOutput{}, serr
 	}
+	// The activity window and the author are shape errors: refuse them before
+	// any store contact (the search edge validates the same way).
+	since, serr := parseRFC3339Bound("velruna_list", "since", in.Since)
+	if serr != nil {
+		return nil, factsOutput{}, serr
+	}
+	until, uerr := parseRFC3339Bound("velruna_list", "until", in.Until)
+	if uerr != nil {
+		return nil, factsOutput{}, uerr
+	}
+	if !since.IsZero() && !until.IsZero() && since.After(until) {
+		return nil, factsOutput{}, errors.New("velruna_list: since is after until")
+	}
 	c, err := s.newClient(ctx)
 	if err != nil {
 		return nil, factsOutput{}, storeError("velruna_list", err)
 	}
-	facts, meta, err := c.List(ctx, in.Project, in.Prefix, sort, client.NavFilters{})
+	f := client.NavFilters{Since: since, Until: until, Author: strings.TrimSpace(in.Author)}
+	facts, meta, err := c.List(ctx, in.Project, in.Prefix, sort, f)
 	if err != nil {
 		return nil, factsOutput{}, storeError("velruna_list", err)
 	}
@@ -256,7 +291,7 @@ func (s *mcpServer) list(ctx context.Context, req *mcp.CallToolRequest, in listI
 		}
 		facts = kept
 	}
-	out := factsOutput{Count: len(facts), Truncated: rawLen > client.NavSizeCap, Skipped: meta.Skipped, Facts: newFactViews(facts, in.IncludeHistory, compact)}
+	out := factsOutput{Count: len(facts), Truncated: rawLen > client.NavSizeCap, Skipped: meta.Skipped, Notes: meta.Notes, Facts: newFactViews(facts, in.IncludeHistory, compact)}
 	if out.Count == 0 {
 		// Same contract as search: a bare 0 invites guessing; name the next
 		// right move. The status filter runs client-side, so an all-obsolete

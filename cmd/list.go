@@ -42,12 +42,26 @@ deliberate per audience, do not expect one to match the other by default.`,
 				fatalErr(pErr)
 			}
 			listFlags.prefix = normPrefix
+			// The activity window and the author are shape errors: refuse them
+			// before any store contact (the search edge validates the same way).
+			since, serr := parseRFC3339Bound("list", "--since", listFlags.since)
+			if serr != nil {
+				fatalErr(serr)
+			}
+			until, uerr := parseRFC3339Bound("list", "--until", listFlags.until)
+			if uerr != nil {
+				fatalErr(uerr)
+			}
+			if !since.IsZero() && !until.IsZero() && since.After(until) {
+				fatalErr(errors.New("list: --since is after --until"))
+			}
 			ctx := context.Background()
 			c, err := newClient()
 			if err != nil {
 				fatalErr(err)
 			}
-			facts, meta, err := c.List(ctx, project, listFlags.prefix, "key", client.NavFilters{})
+			f := client.NavFilters{Since: since, Until: until, Author: strings.TrimSpace(listFlags.author)}
+			facts, meta, err := c.List(ctx, project, listFlags.prefix, "key", f)
 			if err != nil {
 				fatalErr(err)
 			}
@@ -58,12 +72,18 @@ deliberate per audience, do not expect one to match the other by default.`,
 				if err := noteSkipped(os.Stdout, meta); err != nil {
 					fatalErr(err)
 				}
+				if err := noteFilters(os.Stdout, meta); err != nil {
+					fatalErr(err)
+				}
 				return
 			}
 			if err := printFacts(os.Stdout, facts, time.Now().UTC()); err != nil {
 				fatalErr(err)
 			}
 			if err := noteSkipped(os.Stdout, meta); err != nil {
+				fatalErr(err)
+			}
+			if err := noteFilters(os.Stdout, meta); err != nil {
 				fatalErr(err)
 			}
 			if meta.Total > client.NavSizeCap {
@@ -75,6 +95,9 @@ deliberate per audience, do not expect one to match the other by default.`,
 	}
 	cmd.Flags().StringVar(&listFlags.prefix, "prefix", "",
 		"keep only keys starting with this prefix (trailing * allowed), e.g. \"<project>:state:\"")
+	cmd.Flags().StringVar(&listFlags.since, "since", "", "only facts whose updated_at is at or after this RFC3339 timestamp (e.g. 2026-12-01T00:00:00Z)")
+	cmd.Flags().StringVar(&listFlags.until, "until", "", "only facts whose updated_at is at or before this RFC3339 timestamp")
+	cmd.Flags().StringVar(&listFlags.author, "author", "", "only facts written by this author label (exact on a current store; analyzed on a pre-marker store — the answer notes which)")
 	// The status/sort asymmetry with velruna_list (verified-only,
 	// updated-desc default) is a deliberate per-audience choice, stated in
 	// the Long above — not drift.
@@ -83,6 +106,9 @@ deliberate per audience, do not expect one to match the other by default.`,
 
 var listFlags struct {
 	prefix string
+	since  string
+	until  string
+	author string
 }
 
 // printFacts renders one-line fact listings to w; shared by list and search.
