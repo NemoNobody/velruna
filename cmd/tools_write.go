@@ -51,7 +51,7 @@ type addOutput struct {
 	// Note explains the least-obvious answer (a same-value touch): without
 	// it, created=false+changed=false reads like a no-op and agents mis-age
 	// the fact.
-	Note string `json:"note,omitempty" jsonschema:"what exactly this write did when the shape alone does not say (same-value touch: observed_at and age keep counting, notes move when supplied and the caller's source is recorded; resurrect: an obsolete fact re-declared alive)"`
+	Note string `json:"note,omitempty" jsonschema:"what exactly this write did when the shape alone does not say (same-value touch: observed_at and age keep counting, notes move when supplied and the caller's source is recorded; resurrect: an obsolete fact re-declared alive; value above value_warn_bytes: the write was accepted, and the soft-threshold warning rides here)"`
 	// Redactions names every span the secret guard replaced IN THIS WRITE
 	// (field, detector pattern, chars — never the text). On a create or a
 	// correction these are the rows of the text this write stored (the value
@@ -232,7 +232,7 @@ type addBatchItem struct {
 	// Note carries velruna_add's same-value/resurrect/summary-ignored note:
 	// a batch caller must see the same honesty the singular edge shows, or a
 	// changed=true resurrection would imply the summary landed.
-	Note string `json:"note,omitempty" jsonschema:"same-value/resurrect/summary note (see velruna_add)"`
+	Note string `json:"note,omitempty" jsonschema:"same-value/resurrect/summary note or a value_warn_bytes warning (see velruna_add)"`
 	// Error carries the item's rejection (guard hit, validation, store
 	// failure). Partial success is legal: OpenSearch writes are per-doc, and
 	// a batch transaction would be a fiction.
@@ -330,7 +330,7 @@ type patchOutput struct {
 	Changed    bool   `json:"changed" jsonschema:"true = a journaled event landed (new value, status transition, superseded_by link, or a re-confirmation); false = qualifier-only touch"`
 	Status     string `json:"status" jsonschema:"status of the fact after the patch"`
 	Reverified bool   `json:"reverified,omitempty" jsonschema:"true when the patch re-confirmed the value in place (observed_at moved, op=rediscovery journaled, value unchanged)"`
-	Note       string `json:"note,omitempty" jsonschema:"set on a qualifier-only touch: observed_at and age untouched, the journal not appended"`
+	Note       string `json:"note,omitempty" jsonschema:"note about this patch: a qualifier-only touch (observed_at and age untouched, the journal not appended), or a stored value above value_warn_bytes (accepted anyway — the hard limit is the cluster's http.max_content_length)"`
 	// Redactions: what this patch stored — on a value change the rows of the
 	// text fields it wrote (value plus any summary/notes it supplied), on a
 	// qualifier-only patch the fields it wrote.

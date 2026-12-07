@@ -1473,6 +1473,28 @@ func TestMCPSearchAuthorDriftNoteSurfaced(t *testing.T) {
 		}
 	})
 
+	// The list surface carries it too: the same caveat must reach velruna_list
+	// answers (the drift feature exists for both read edges).
+	t.Run("text store list carries the note", func(t *testing.T) {
+		fake := newFake("text")
+		t.Cleanup(fake.Close)
+		session := connectTestServer(t, "OPENSEARCH_URL="+fake.URL)
+		res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "velruna_list",
+			Arguments: map[string]any{"project": "p", "author": "mrnobody"},
+		})
+		if err != nil {
+			t.Fatalf("CallTool(velruna_list): %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("list failed: %s", toolText(res))
+		}
+		raw, _ := json.Marshal(res.StructuredContent)
+		if !strings.Contains(string(raw), `"notes"`) || !strings.Contains(string(raw), "analyzed") {
+			t.Fatalf("want the analyzed-match note on list, got: %s", raw)
+		}
+	})
+
 	t.Run("keyword store stays silent", func(t *testing.T) {
 		fake := newFake("keyword")
 		t.Cleanup(fake.Close)
