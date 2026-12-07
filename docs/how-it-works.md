@@ -182,6 +182,11 @@ A value over
 `summary_min_len` requires `--summary`
 (the store's table of contents, see below).
 
+Values carry no velruna-imposed size cap: the effective ceiling is the
+cluster's `http.max_content_length` (default 100 MB, configurable per
+deployment). `value_warn_bytes` (default 16 MiB, `0` = off) is the soft
+threshold — a write above it is accepted, and the answer carries a warning.
+
 ### get
 
 ```

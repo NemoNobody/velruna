@@ -6,6 +6,35 @@ under `## Unreleased`; the release commit moves that section under its version
 number (`.github/workflows/release.yml` reads the heading to build the release
 notes).
 
+## Unreleased
+
+### Added
+
+- Search and list take an activity window and an author filter: `since`/`until`
+  (RFC3339, bounding `updated_at` — the journal window semantics) and `author`,
+  as CLI flags `--since`/`--until`/`--author` and as MCP inputs. The author
+  filter is a match query — exact on the current `keyword` mapping, analyzed on
+  a pre-marker store; on such a store the answer carries a `notes` caveat
+  (additive MCP field; old answers are unchanged).
+- `velruna status` and `velruna_status` report `binary_path`: the executable
+  the process actually runs (symlinks resolved) — which build the running MCP
+  server is, when an editor holds an old copy after an update.
+- CLI `get` prints the stable fact id (`id:`), and `journal` prints `fact_id:`
+  under its header: `velruna workset add` takes fact ids, and the CLI hid them.
+- `value_warn_bytes` (default 16 MiB, `0` = off; env `VELRUNA_VALUE_WARN_BYTES`):
+  the soft threshold for a single stored value. A write above it is accepted and
+  the answer carries a warning — the effective hard limit is the cluster's
+  `http.max_content_length`, which velruna cannot enforce from the client.
+- Rule pack: the bulk-retirement recipe — `velruna_patch_batch` with
+  `status: "obsolete"` flips up to 10 facts per call; retirement is the
+  cleanup, never deletion.
+
+### Changed
+
+- Dependencies: `opensearch-go` 4.8.2 → 4.8.3 and the MCP go-sdk 1.8.0 → 1.9.0
+  (hardening: standard JSON-RPC error codes, exact JSON number decoding, stdio
+  frame cap; no protocol revision change, no API changes needed).
+
 ## v0.10.1 — 2026-12-05
 
 ### Added

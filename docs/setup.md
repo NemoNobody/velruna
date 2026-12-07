@@ -427,6 +427,12 @@ in front:
   (default 2000) must ship a `summary` (CLI `--summary`, MCP `summary`), kept
   under `summary_max_len` (default 400). Set `summary_min_len: 0` to disable
   the requirement, `summary_max_len: 0` to leave the summary uncapped.
+- A single fact has no velruna-imposed size cap: the effective ceiling is the
+  cluster's `http.max_content_length` (default 100 MB, configurable per
+  deployment — check your own store, not ours). `value_warn_bytes` (env
+  `VELRUNA_VALUE_WARN_BYTES`, default 16777216 = 16 MiB, `0` = off) is the
+  soft threshold: a write above it is accepted, and the answer carries a
+  warning. Large values want a `summary` anyway (the table of contents).
 - Block extraction is tunable: `fetch_block_chars` (env
   `VELRUNA_FETCH_BLOCK_CHARS`, default 8000, range 1000..64000) is the target
   size of one stored block — a longer section is split at a line boundary, not
@@ -491,7 +497,8 @@ lists the active ones by name, never by value):
 `VELRUNA_FETCH_RESPECT_ROBOTS`, `VELRUNA_FETCH_ALLOW_PRIVATE`,
 `VELRUNA_FETCH_RENDER`, `VELRUNA_FETCH_OBSCURA_PATH`,
 `VELRUNA_FETCH_OBSCURA_STEALTH`,
-`VELRUNA_LOCAL_REPO_ROOTS`, `VELRUNA_REPO_SCAN_DEPTH`.
+`VELRUNA_LOCAL_REPO_ROOTS`, `VELRUNA_REPO_SCAN_DEPTH`,
+`VELRUNA_VALUE_WARN_BYTES`.
 
 The desktop-keyring knobs `VELRUNA_KEYRING_COLLECTION` and
 `VELRUNA_KWALLET_NAME` (§3) are honoured too, but they are read outside the

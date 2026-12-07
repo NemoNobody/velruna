@@ -36,6 +36,13 @@ empty. VS Code asks again whenever the server definition changes — expect a
 prompt while iterating on the config; rebuilding the `velruna` binary alone does
 not change the definition.
 
+**The server process holds its own binary.** Updating the `velruna` file on
+disk does not update an already-running server: the editor's MCP client keeps
+the old process until the client (or the window) restarts. `velruna status`
+reports `binary_path` — the executable the running process actually uses — so
+you can verify which build the server you are talking to is, instead of
+guessing across a restart.
+
 A registration in `~/.copilot/mcp-config.json`:
 
 ```json
