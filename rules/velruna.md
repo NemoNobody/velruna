@@ -180,6 +180,10 @@ conflict with a higher layer (see [User rules](#user-rules)).
 - Long values need a `summary` (the store's table of contents).
 - `stale: true` is a signal to re-verify against the source, not a verdict.
 - Do not store the obvious, the one-off, or secrets.
+- Cleanup is retirement, never deletion: `velruna_patch_batch` flips up to
+  10 facts to `obsolete` in one call (`status: "obsolete"` + `reason`);
+  for more, chain calls or loop `velruna obsolete` in the CLI. The store is
+  memory — a retired fact keeps its journal.
 
 ### Reading (recommendation)
 
