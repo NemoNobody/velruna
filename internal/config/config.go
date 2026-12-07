@@ -412,7 +412,8 @@ func LoadConfig() (*Config, error) {
 // VELRUNA_FETCH_PROXY_FALLBACK, VELRUNA_FETCH_RESPECT_ROBOTS,
 // VELRUNA_FETCH_ALLOW_PRIVATE, VELRUNA_FETCH_RENDER,
 // VELRUNA_FETCH_OBSCURA_PATH, VELRUNA_FETCH_OBSCURA_STEALTH,
-// VELRUNA_LOCAL_REPO_ROOTS (comma-separated), VELRUNA_REPO_SCAN_DEPTH.
+// VELRUNA_LOCAL_REPO_ROOTS (comma-separated), VELRUNA_REPO_SCAN_DEPTH,
+// VELRUNA_VALUE_WARN_BYTES.
 func LoadConfigFrom(explicitPath string) (*Config, error) {
 	return loadConfig(explicitPath, FindConfigPath)
 }
@@ -593,6 +594,16 @@ func loadConfig(explicitPath string, finder func() string) (*Config, error) {
 			return nil, fmt.Errorf("VELRUNA_FETCH_MAX_BYTES: %w", err)
 		}
 		cfg.FetchMaxBytes = n
+	}
+	if v := os.Getenv("VELRUNA_VALUE_WARN_BYTES"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("VELRUNA_VALUE_WARN_BYTES: %w", err)
+		}
+		if n < 0 {
+			return nil, fmt.Errorf("VELRUNA_VALUE_WARN_BYTES: must be >= 0 (0 disables the warning), got %d", n)
+		}
+		cfg.ValueWarnBytes = n
 	}
 	if v := os.Getenv("VELRUNA_FETCH_BLOCK_CHARS"); v != "" {
 		n, err := strconv.Atoi(v)

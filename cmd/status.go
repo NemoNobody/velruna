@@ -60,6 +60,7 @@ var statusEnvVars = []string{
 	"VELRUNA_FETCH_OBSCURA_STEALTH",
 	"VELRUNA_LOCAL_REPO_ROOTS",
 	"VELRUNA_REPO_SCAN_DEPTH",
+	"VELRUNA_VALUE_WARN_BYTES",
 }
 
 // permWarning flags a plaintext password living in a file that group/others
