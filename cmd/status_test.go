@@ -173,3 +173,60 @@ func TestCollectStatusConfigChain(t *testing.T) {
 		t.Errorf("CLI status URL = %q, want the cwd file's endpoint", rep.URL)
 	}
 }
+
+// TestRunningBinaryPath pins the identity half of status: the executable of
+// the process resolves to an existing path (symlinks followed), so an agent
+// can compare it with the binary it just updated.
+func TestRunningBinaryPath(t *testing.T) {
+	got := runningBinaryPath()
+	if got == "" {
+		t.Fatal("runningBinaryPath() = empty in a test process")
+	}
+	if _, err := os.Stat(got); err != nil {
+		t.Errorf("runningBinaryPath() = %q does not exist: %v", got, err)
+	}
+	if resolved, err := filepath.EvalSymlinks(got); err == nil && resolved != got {
+		t.Errorf("runningBinaryPath() = %q, want the symlink-resolved %q", got, resolved)
+	}
+}
+
+// TestPrintStatusBinaryLine: the binary line renders when the path is known
+// and stays absent when it is not (an unresolvable path must not print an
+// empty line).
+func TestPrintStatusBinaryLine(t *testing.T) {
+	base := statusReport{
+		MCPVersion:         "test",
+		StartedAt:          "2026-12-07T00:00:00Z",
+		URL:                "https://127.0.0.1:9200",
+		Index:              "velruna",
+		HistoryIndexPeriod: "month",
+		HistoryLimit:       20,
+	}
+
+	t.Run("with path", func(t *testing.T) {
+		rep := base
+		rep.BinaryPath = "/usr/local/bin/velruna"
+		var b strings.Builder
+		if err := printStatus(&b, rep); err != nil {
+			t.Fatalf("printStatus: %v", err)
+		}
+		out := b.String()
+		if !strings.Contains(out, "\nbinary: /usr/local/bin/velruna\n") {
+			t.Errorf("binary line missing: %s", out)
+		}
+		if strings.Index(out, "binary:") < strings.Index(out, "started") {
+			t.Errorf("binary line must follow the started line: %s", out)
+		}
+	})
+
+	t.Run("without path", func(t *testing.T) {
+		rep := base
+		var b strings.Builder
+		if err := printStatus(&b, rep); err != nil {
+			t.Fatalf("printStatus: %v", err)
+		}
+		if strings.Contains(b.String(), "binary:") {
+			t.Errorf("an unresolved path must not print a binary line: %s", b.String())
+		}
+	})
+}

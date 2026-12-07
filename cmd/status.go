@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/user"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -84,6 +85,21 @@ func permWarning(cfg *config.Config, configFile string) string {
 // just installed?" question.
 var processStart = time.Now().UTC()
 
+// runningBinaryPath resolves the executable of this process (symlinks
+// followed): the answer to "which binary is really running" when an editor
+// holds an old copy after an update. Status never fails over it: an
+// unresolvable path stays empty.
+func runningBinaryPath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+		return resolved
+	}
+	return exe
+}
+
 // statusReport is the shared diagnostics payload behind `velruna status` and the
 // velruna_status MCP tool. It never carries an error: it describes the situation
 // so both a human and an agent can act on it.
@@ -92,6 +108,7 @@ type statusReport struct {
 	MCPVersion         string               `json:"mcp_version" jsonschema:"velruna MCP server version (dev for source builds; the git tag for releases) — NOT the OpenSearch version"`
 	Commit             string               `json:"commit,omitempty" jsonschema:"git commit this binary was stamped from (release/dev builds); empty for plain source builds"`
 	StartedAt          string               `json:"started_at" jsonschema:"RFC3339 when this MCP server process started (a restart after an update moves it)"`
+	BinaryPath         string               `json:"binary_path,omitempty" jsonschema:"path of the executable this process runs (symlinks resolved): compare it with the binary you just updated to tell whether the running server is the new build — an editor may hold the old one until it restarts; empty when the path could not be resolved"`
 	URL                string               `json:"url" jsonschema:"the OpenSearch URL that was tried"`
 	URLs               []string             `json:"urls,omitempty" jsonschema:"every node address the client dials (a cluster may list several); absent when only one is configured"`
 	Index              string               `json:"index" jsonschema:"the index name used for facts"`
@@ -188,6 +205,7 @@ func collectStatus(ctx context.Context, confPath string, noCWD bool) statusRepor
 		MCPVersion: version.Version,
 		Commit:     version.Commit,
 		StartedAt:  processStart.Format(time.RFC3339),
+		BinaryPath: runningBinaryPath(),
 	}
 	setEnvOverrides(&rep)
 
@@ -393,6 +411,10 @@ func printStatus(w io.Writer, rep statusReport) error {
 	}
 	b.WriteString(", started ")
 	b.WriteString(rep.StartedAt)
+	if rep.BinaryPath != "" {
+		b.WriteString("\nbinary: ")
+		b.WriteString(rep.BinaryPath)
+	}
 	b.WriteString("\nurl: ")
 	b.WriteString(rep.URL)
 	if len(rep.URLs) > 1 {
