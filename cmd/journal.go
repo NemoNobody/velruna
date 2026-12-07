@@ -99,6 +99,14 @@ the lifetime.`,
 				b.WriteString(" entries failed to decode (index corruption: report to the user, raising --limit does not recover them)")
 			}
 			b.WriteString("\n")
+			if len(entries) > 0 && entries[0].FactID != "" {
+				// The id is what velruna workset add references; the journal is
+				// where the CLI reader already is, so print it there (the CLI
+				// used to hide it: workset users had to reach for the MCP view).
+				b.WriteString("fact_id: ")
+				b.WriteString(entries[0].FactID)
+				b.WriteString("\n")
+			}
 			for _, e := range entries {
 				b.WriteString("  - ")
 				b.WriteString(displayTime(e.CreatedAt))

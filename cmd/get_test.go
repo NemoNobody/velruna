@@ -97,6 +97,35 @@ func TestPrintFactHistoryShapes(t *testing.T) {
 	}
 }
 
+// get prints the stable fact id (what `velruna workset add` references);
+// a fact stored before the field existed prints nothing rather than an
+// empty id line.
+func TestPrintFactShowsID(t *testing.T) {
+	now := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
+
+	f := testFact()
+	f.FactID = "abc-123"
+	var buf bytes.Buffer
+	if err := printFact(&buf, f, now, false, nil, 0, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "id: abc-123\n") {
+		t.Errorf("the fact id must be rendered: %s", out)
+	}
+	if strings.Index(out, "key:") > strings.Index(out, "id: abc-123") {
+		t.Errorf("the id must follow the key: %s", out)
+	}
+
+	buf.Reset()
+	if err := printFact(&buf, testFact(), now, false, nil, 0, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "id:") {
+		t.Errorf("a fact without an id must not render an empty id line: %s", buf.String())
+	}
+}
+
 // Every rendered timestamp is UTC and says so; a zero updated_at (legacy
 // rows) must render "unknown", not year 1 (finding 141).
 func TestDisplayTimeUTCAndZero(t *testing.T) {
