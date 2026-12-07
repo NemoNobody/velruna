@@ -1599,3 +1599,79 @@ func TestMCPPatchValueWarnNote(t *testing.T) {
 		t.Fatalf("the batch item must carry the warning, got: %s", raw)
 	}
 }
+
+// TestMCPBatchPartialSuccessCarriesValueWarning pins the partial-success
+// warning (pro review MINOR): the fact doc landed and only the journal
+// follow-up lagged — the value DID cross the soft threshold, so the batch
+// item carries the warning next to its error. The single edge discards the
+// typed output with the error (documented rule); the batch is where the note
+// must survive.
+func TestMCPBatchPartialSuccessCarriesValueWarning(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/velruna":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/velruna/_doc/"):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"error":{"type":"document_missing_exception","reason":"no such document","index":"velruna"},"status":404}`)
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "-history-"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":{"type":"cluster_block_exception","reason":"journal write blocked"},"status":500}`)
+		default:
+			_, _ = io.WriteString(w, `{"_index":"velruna","_id":"w","_version":1,"_seq_no":0,"_primary_term":1,"result":"created"}`)
+		}
+	}))
+	t.Cleanup(fake.Close)
+
+	session := connectTestServer(t, "OPENSEARCH_URL="+fake.URL, "VELRUNA_VALUE_WARN_BYTES=8")
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "velruna_add_batch",
+		Arguments: map[string]any{"items": []any{
+			map[string]any{"key": "w", "value": "value above the threshold", "category": "config"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(velruna_add_batch): %v", err)
+	}
+	raw, _ := json.Marshal(res.StructuredContent)
+	if !strings.Contains(string(raw), "value_warn_bytes") {
+		t.Fatalf("the partial-success item must carry the warning, got: %s", raw)
+	}
+}
+
+// TestMCPPatchBatchPartialSuccessCarriesValueWarning is the patch twin: a
+// value change landed, the journal append lagged — the item carries the
+// warning (the addOne partial rule, kept symmetric).
+func TestMCPPatchBatchPartialSuccessCarriesValueWarning(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/velruna":
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/velruna/_doc/"):
+			_, _ = io.WriteString(w, `{"_index":"velruna","_id":"k","_version":1,"_seq_no":3,"_primary_term":1,"found":true,"_source":{"key":"k","value":"old","category":"config","project":"p","status":"verified"}}`)
+		case r.Method == http.MethodPut && strings.Contains(r.URL.Path, "-history-"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":{"type":"cluster_block_exception","reason":"journal write blocked"},"status":500}`)
+		default:
+			_, _ = io.WriteString(w, `{"_index":"velruna","_id":"k","result":"updated"}`)
+		}
+	}))
+	t.Cleanup(fake.Close)
+
+	session := connectTestServer(t, "OPENSEARCH_URL="+fake.URL, "VELRUNA_VALUE_WARN_BYTES=8")
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "velruna_patch_batch",
+		Arguments: map[string]any{"items": []any{
+			map[string]any{"key": "k", "value": "new value above the threshold"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(velruna_patch_batch): %v", err)
+	}
+	raw, _ := json.Marshal(res.StructuredContent)
+	if !strings.Contains(string(raw), "value_warn_bytes") {
+		t.Fatalf("the partial-success item must carry the warning, got: %s", raw)
+	}
+}

@@ -59,6 +59,7 @@ func resetProcessCaches() {
 	infraGatesMu.Lock()
 	infraGates = map[string]*installGate{}
 	infraGatesMu.Unlock()
+	resetAuthorTypeCache()
 }
 
 // newFakeClientCfg is newFakeClient with a hook to override config values
