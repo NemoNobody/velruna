@@ -226,6 +226,64 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.WorksetCursorTTLDays != 7 {
 		t.Errorf("WorksetCursorTTLDays = %d, want default 7", cfg.WorksetCursorTTLDays)
 	}
+	if cfg.ValueWarnBytes != 16<<20 {
+		t.Errorf("ValueWarnBytes = %d, want default 16MiB (%d)", cfg.ValueWarnBytes, 16<<20)
+	}
+}
+
+// TestLoadConfig_ValueWarnBytes: the soft value threshold is a warning knob,
+// not a refusal: a file value lands, 0 disables, a negative is a config error
+// (the same shape as the job byte knobs).
+func TestLoadConfig_ValueWarnBytes(t *testing.T) {
+	t.Run("file override", func(t *testing.T) {
+		dir := t.TempDir()
+		restore := chdir(t, dir)
+		defer restore()
+		clearEnv(t)
+		fc := filepath.Join(dir, "velruna.conf")
+		if err := os.WriteFile(fc, []byte(`{"value_warn_bytes": 4096}`), 0644); err != nil {
+			t.Fatalf("write velruna.conf: %v", err)
+		}
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.ValueWarnBytes != 4096 {
+			t.Errorf("ValueWarnBytes = %d, want the file's 4096", cfg.ValueWarnBytes)
+		}
+	})
+
+	t.Run("zero disables", func(t *testing.T) {
+		dir := t.TempDir()
+		restore := chdir(t, dir)
+		defer restore()
+		clearEnv(t)
+		fc := filepath.Join(dir, "velruna.conf")
+		if err := os.WriteFile(fc, []byte(`{"value_warn_bytes": 0}`), 0644); err != nil {
+			t.Fatalf("write velruna.conf: %v", err)
+		}
+		cfg, err := LoadConfig()
+		if err != nil {
+			t.Fatalf("LoadConfig: %v", err)
+		}
+		if cfg.ValueWarnBytes != 0 {
+			t.Errorf("ValueWarnBytes = %d, want 0 (off)", cfg.ValueWarnBytes)
+		}
+	})
+
+	t.Run("negative is an error", func(t *testing.T) {
+		dir := t.TempDir()
+		restore := chdir(t, dir)
+		defer restore()
+		clearEnv(t)
+		fc := filepath.Join(dir, "velruna.conf")
+		if err := os.WriteFile(fc, []byte(`{"value_warn_bytes": -1}`), 0644); err != nil {
+			t.Fatalf("write velruna.conf: %v", err)
+		}
+		if _, err := LoadConfig(); err == nil || !strings.Contains(err.Error(), "value_warn_bytes") {
+			t.Fatalf("LoadConfig = %v, want a value_warn_bytes error", err)
+		}
+	})
 }
 
 func TestLoadConfig_NoFileNoEnv(t *testing.T) {

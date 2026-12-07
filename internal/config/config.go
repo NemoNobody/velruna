@@ -172,6 +172,13 @@ type Config struct {
 	// a credential split across a chunk boundary is still caught.
 	JobRedactTailBytes int64 `json:"job_redact_tail_bytes"`
 
+	// ValueWarnBytes is the soft threshold for a single stored value: a write
+	// above it is still accepted, but the answer carries a warning. It is not
+	// a refusal — the effective hard limit is the cluster's
+	// http.max_content_length (default 100MB, configurable per deployment),
+	// which velruna cannot enforce from the client. 0 disables the warning.
+	ValueWarnBytes int64 `json:"value_warn_bytes"`
+
 	// IndexReplicas is the replica count stamped on every velruna index the
 	// client creates (facts, docs, journal template). -1 (default) = auto:
 	// a lone data node gets 0 (a replica there could never assign: permanent
@@ -349,6 +356,7 @@ func DefaultConfig() *Config {
 		JobMaxTotal:                6,
 		JobFetchPerHost:            2,
 		JobRedactTailBytes:         8 << 10,
+		ValueWarnBytes:             16 << 20,
 		IndexReplicas:              -1,
 		FetchTimeoutSeconds:        30,
 		FetchMaxBytes:              2_000_000,
@@ -926,6 +934,7 @@ type fileConfig struct {
 	JobMaxTotal                *int     `json:"job_max_total"`
 	JobFetchPerHost            *int     `json:"job_fetch_per_host"`
 	JobRedactTailBytes         *int64   `json:"job_redact_tail_bytes"`
+	ValueWarnBytes             *int64   `json:"value_warn_bytes"`
 	IndexReplicas              *int     `json:"index_replicas"`
 	FetchTimeoutSeconds        *int     `json:"fetch_timeout_seconds"`
 	FetchMaxBytes              *int     `json:"fetch_max_bytes"`
@@ -1105,6 +1114,7 @@ func loadFile(cfg *Config, path string) error {
 		{"job_log_segment_bytes", func(v int64) { cfg.JobLogSegmentBytes = v }, c.JobLogSegmentBytes, 64 << 10},
 		{"job_log_max_total_bytes", func(v int64) { cfg.JobLogMaxTotalBytes = v }, c.JobLogMaxTotalBytes, 0},
 		{"job_redact_tail_bytes", func(v int64) { cfg.JobRedactTailBytes = v }, c.JobRedactTailBytes, 0},
+		{"value_warn_bytes", func(v int64) { cfg.ValueWarnBytes = v }, c.ValueWarnBytes, 0},
 	} {
 		if item.val == nil {
 			continue
