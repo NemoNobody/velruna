@@ -21,6 +21,9 @@ notes).
   server is, when an editor holds an old copy after an update.
 - CLI `get` prints the stable fact id (`id:`), and `journal` prints `fact_id:`
   under its header: `velruna workset add` takes fact ids, and the CLI hid them.
+  The MCP fact rows (`velruna_get`/`velruna_list`/`velruna_search`/
+  `velruna_keys`) carry `fact_id` too — compact rows included (identity, not
+  authorship); it is absent for facts stored before the field existed.
 - `value_warn_bytes` (default 16 MiB, `0` = off; env `VELRUNA_VALUE_WARN_BYTES`):
   the soft threshold for a single stored value. A write above it is accepted and
   the answer carries a warning — the effective hard limit is the cluster's
