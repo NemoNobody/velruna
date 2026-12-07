@@ -1579,4 +1579,23 @@ func TestMCPPatchValueWarnNote(t *testing.T) {
 	if strings.Contains(string(raw), "value_warn_bytes") {
 		t.Fatalf("a qualifier-only patch must stay silent, got: %s", raw)
 	}
+
+	// The batch boundary must not drop what the single edge says: a value
+	// patch in a batch carries the warning on its item (the add_batch rule).
+	res, err = session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "velruna_patch_batch",
+		Arguments: map[string]any{"items": []any{
+			map[string]any{"key": "k", "value": "another value above the threshold"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(velruna_patch_batch): %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("patch batch failed: %s", toolText(res))
+	}
+	raw, _ = json.Marshal(res.StructuredContent)
+	if !strings.Contains(string(raw), "value_warn_bytes") {
+		t.Fatalf("the batch item must carry the warning, got: %s", raw)
+	}
 }

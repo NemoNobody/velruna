@@ -463,10 +463,14 @@ type patchBatchOutput struct {
 }
 
 type patchBatchItem struct {
-	Key        string            `json:"key" jsonschema:"the item's key"`
-	Changed    bool              `json:"changed" jsonschema:"see velruna_patch"`
-	Reverified bool              `json:"reverified,omitempty" jsonschema:"see velruna_patch"`
-	Status     string            `json:"status,omitempty" jsonschema:"status of the fact after the patch"`
+	Key        string `json:"key" jsonschema:"the item's key"`
+	Changed    bool   `json:"changed" jsonschema:"see velruna_patch"`
+	Reverified bool   `json:"reverified,omitempty" jsonschema:"see velruna_patch"`
+	Status     string `json:"status,omitempty" jsonschema:"status of the fact after the patch"`
+	// Note carries velruna_patch's note (qualifier-only touch, value-threshold
+	// warning): the add_batch rule kept symmetric — a batch item must not
+	// silently drop what the single edge says.
+	Note       string            `json:"note,omitempty" jsonschema:"qualifier/value-threshold note (see velruna_patch)"`
 	Error      string            `json:"error,omitempty" jsonschema:"this item's failure (guard/validation/store); other items were processed regardless"`
 	Redactions []model.Redaction `json:"redactions,omitempty" jsonschema:"audit rows this patch stored (see velruna_patch)"`
 }
@@ -497,7 +501,7 @@ func (s *mcpServer) patchBatch(ctx context.Context, req *mcp.CallToolRequest, in
 	out := patchBatchOutput{Items: make([]patchBatchItem, 0, len(in.Items))}
 	for i, it := range in.Items {
 		res, err := s.patchOne(ctx, cfg, c, cErr, it)
-		item := patchBatchItem{Key: strings.TrimSpace(it.Key), Changed: res.Changed, Status: res.Status, Reverified: res.Reverified, Redactions: res.Redactions}
+		item := patchBatchItem{Key: strings.TrimSpace(it.Key), Changed: res.Changed, Status: res.Status, Reverified: res.Reverified, Note: res.Note, Redactions: res.Redactions}
 		if err != nil {
 			// Batch label, same as velruna_add_batch: the item failed, not
 			// the single-patch tool. Strip both single-patch labels — the
