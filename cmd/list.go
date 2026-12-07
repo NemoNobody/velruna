@@ -47,7 +47,7 @@ deliberate per audience, do not expect one to match the other by default.`,
 			if err != nil {
 				fatalErr(err)
 			}
-			facts, meta, err := c.List(ctx, project, listFlags.prefix, "key")
+			facts, meta, err := c.List(ctx, project, listFlags.prefix, "key", client.NavFilters{})
 			if err != nil {
 				fatalErr(err)
 			}

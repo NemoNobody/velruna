@@ -74,7 +74,7 @@ func SearchCmd() *cobra.Command {
 				}
 				keyword = kw[0]
 			}
-			facts, meta, err := c.Search(ctx, query, strings.TrimSpace(searchFlags.project), strings.ToLower(strings.TrimSpace(searchFlags.category)), status, keyword, searchFlags.limit)
+			facts, meta, err := c.Search(ctx, query, strings.TrimSpace(searchFlags.project), strings.ToLower(strings.TrimSpace(searchFlags.category)), status, keyword, client.NavFilters{}, searchFlags.limit)
 			if err != nil {
 				fatalErr(err)
 			}

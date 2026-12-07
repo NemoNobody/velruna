@@ -882,7 +882,7 @@ func TestListPrefixScope(t *testing.T) {
 		return http.StatusInternalServerError, `{"status":500,"error":"unexpected request: ` + r.Method + ` ` + r.Path + `"}`
 	})
 
-	if _, _, err := c.List(context.Background(), "velruna", "velruna:state:*", "key"); err != nil {
+	if _, _, err := c.List(context.Background(), "velruna", "velruna:state:*", "key", NavFilters{}); err != nil {
 		t.Fatalf("List: %v", err)
 	}
 	reqs := fake.requestsFor(http.MethodPost, "/velruna/_search")
@@ -913,7 +913,7 @@ func TestListPrefixScope(t *testing.T) {
 	fake.requests = nil
 	fake.mu.Unlock()
 
-	if _, _, err := c.List(context.Background(), "velruna", "a*b", "key"); err == nil {
+	if _, _, err := c.List(context.Background(), "velruna", "a*b", "key", NavFilters{}); err == nil {
 		t.Error("List with middle * must fail")
 	}
 	if len(fake.requestsFor(http.MethodPost, "/velruna/_search")) != 0 {
@@ -934,7 +934,7 @@ func TestSearchMetaTotalAndSkipped(t *testing.T) {
 		return http.StatusInternalServerError, `{"status":500,"error":"unexpected request: ` + r.Method + ` ` + r.Path + `"}`
 	})
 
-	facts, meta, err := c.Search(context.Background(), "q", "", "", "", "", 0)
+	facts, meta, err := c.Search(context.Background(), "q", "", "", "", "", NavFilters{}, 0)
 	if err != nil {
 		t.Fatalf("Search: %v", err)
 	}
