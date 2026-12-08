@@ -113,7 +113,7 @@ mounted config that carries it.
         "-e", "VELRUNA_CONF=/etc/velruna/velruna.conf",
         "-e", "OPENSEARCH_PASSWORD",
         "-v", "/home/me/.velruna.conf:/etc/velruna/velruna.conf:ro",
-        "ghcr.io/nemonobody/velruna:0.10.1",
+        "ghcr.io/nemonobody/velruna:0.10.2",
         "mcp"
       ]
     }

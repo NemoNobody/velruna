@@ -6,7 +6,7 @@ under `## Unreleased`; the release commit moves that section under its version
 number (`.github/workflows/release.yml` reads the heading to build the release
 notes).
 
-## Unreleased
+## v0.10.2 — 2026-12-08
 
 ### Added
 
