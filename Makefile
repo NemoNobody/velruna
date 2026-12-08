@@ -3,8 +3,8 @@
 
 # Working tree version: the next release. The release workflow stamps the tag
 # name itself, so a tag build is unaffected by this default:
-# make release VERSION=v0.9.0.
-VERSION ?= 0.9.0
+# make release VERSION=v0.10.2.
+VERSION ?= 0.10.2
 # Bundle artifacts drop the tag's leading v (release.yml does the same).
 MCPB_VERSION ?= $(patsubst v%,%,$(VERSION))
 # Commit stamps the exact tree into the binary (velruna_status reports it).
